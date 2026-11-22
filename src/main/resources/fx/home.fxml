@@ -186,42 +186,72 @@
             </Region>
 
             <!-- BOTÓN CERRAR SESIÓN (ámbar) -->
-            <Button fx:id="btnCerrarSesion" onAction="#cerrarSesion"
-                maxWidth="Infinity" alignment="CENTER_LEFT"
-                styleClass="sidebar-item-logout">
-                <graphic>
-                    <HBox spacing="12" alignment="CENTER_LEFT">
-                        <StackPane minWidth="34" minHeight="34" maxWidth="34" maxHeight="34">
-                            <Circle radius="17" fill="white" stroke="#fcd34d" strokeWidth="1.2" />
-                            <Label text="⎋"
-                                style="-fx-font-size: 15px; -fx-font-weight: 900; -fx-text-fill: #b45309;" />
-                        </StackPane>
-                        <VBox spacing="1" alignment="CENTER_LEFT">
-                            <Label text="Cerrar Sesión" styleClass="logout-title" />
-                            <Label text="Volver al login" styleClass="logout-sub" />
-                        </VBox>
-                    </HBox>
-                </graphic>
-            </Button>
+          
+<!-- BOTÓN CERRAR SESIÓN -->
+<Button fx:id="btnCerrarSesion"
+        onAction="#cerrarSesion"
+        maxWidth="Infinity"
+        alignment="CENTER_LEFT"
+        styleClass="sidebar-item-logout">
 
-            <!-- BOTÓN SALIR (rojo) -->
-            <Button fx:id="btnSalirSidebar" onAction="#salir"
-                maxWidth="Infinity" alignment="CENTER_LEFT"
-                styleClass="sidebar-item-salir">
-                <graphic>
-                    <HBox spacing="12" alignment="CENTER_LEFT">
-                        <StackPane minWidth="34" minHeight="34" maxWidth="34" maxHeight="34">
-                            <Circle radius="17" fill="white" stroke="#fca5a5" strokeWidth="1.2" />
-                            <Label text="⏻"
-                                style="-fx-font-size: 15px; -fx-font-weight: 900; -fx-text-fill: #b91c1c;" />
-                        </StackPane>
-                        <VBox spacing="1" alignment="CENTER_LEFT">
-                            <Label text="Salir" styleClass="exit-title" />
-                            <Label text="Cerrar aplicación" styleClass="exit-sub" />
-                        </VBox>
-                    </HBox>
-                </graphic>
-            </Button>
+    <graphic>
+        <HBox spacing="12" alignment="CENTER_LEFT">
+
+            <StackPane minWidth="38"
+                       minHeight="38"
+                       maxWidth="38"
+                       maxHeight="38"
+                       styleClass="logout-icon-container">
+
+                <Label text="⇥"
+                       styleClass="logout-icon"/>
+            </StackPane>
+
+            <VBox spacing="3" alignment="CENTER_LEFT">
+                <Label text="Cerrar sesión"
+                       styleClass="logout-title"/>
+
+                <Label text="Volver al inicio de sesión"
+                       styleClass="logout-sub"/>
+            </VBox>
+
+        </HBox>
+    </graphic>
+</Button>
+
+
+<!-- BOTÓN SALIR -->
+<Button fx:id="btnSalirSidebar"
+        onAction="#salir"
+        maxWidth="Infinity"
+        alignment="CENTER_LEFT"
+        styleClass="sidebar-item-salir">
+
+    <graphic>
+        <HBox spacing="12" alignment="CENTER_LEFT">
+
+            <StackPane minWidth="38"
+                       minHeight="38"
+                       maxWidth="38"
+                       maxHeight="38"
+                       styleClass="exit-icon-container">
+
+                <Label text="⏻"
+                       styleClass="exit-icon"/>
+            </StackPane>
+
+            <VBox spacing="3" alignment="CENTER_LEFT">
+                <Label text="Salir"
+                       styleClass="exit-title"/>
+
+                <Label text="Cerrar aplicación"
+                       styleClass="exit-sub"/>
+            </VBox>
+
+        </HBox>
+    </graphic>
+</Button>
+
 
             <!-- FOOTER -->
             <VBox styleClass="sidebar-footer" spacing="3">

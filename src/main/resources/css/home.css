@@ -218,80 +218,196 @@
 }
 
 /* ==== BOTÓN CERRAR SESIÓN (ÁMBAR - volver al login) ==== */
+/* ==== BOTÓN CERRAR SESIÓN - ÁMBAR COMPLETO ==== */
 .sidebar-item-logout {
-    -fx-background-color: #fffbeb;
+    -fx-background-color: #f59e0b;
     -fx-background-radius: 12;
-    -fx-border-color: #fde68a;
+    -fx-border-color: #f59e0b;
     -fx-border-width: 1.5;
     -fx-border-radius: 12;
     -fx-padding: 11 16;
     -fx-cursor: hand;
     -fx-alignment: CENTER_LEFT;
-    -fx-effect: dropshadow(gaussian, rgba(0,0,0,0.03), 4, 0, 0, 1);
+    -fx-effect: dropshadow(gaussian, rgba(245, 158, 11, 0.25), 8, 0, 0, 2);
 }
+
 .sidebar-item-logout:hover {
-    -fx-background-color: #f59e0b;
-    -fx-border-color: #d97706;
-    -fx-effect: dropshadow(gaussian, rgba(245, 158, 11, 0.45), 14, 0, 0, 4);
-    -fx-translate-y: -1;
-}
-.sidebar-item-logout:pressed {
     -fx-background-color: #d97706;
-    -fx-translate-y: 0;
+    -fx-border-color: #d97706;
 }
+
+.sidebar-item-logout:pressed {
+    -fx-background-color: #b45309;
+}
+
+/* Texto */
 .sidebar-item-logout .logout-title {
     -fx-font-size: 13px;
     -fx-font-weight: 700;
-    -fx-text-fill: #b45309;
-    -fx-font-family: 'Inter', 'Segoe UI', sans-serif;
-}
-.sidebar-item-logout .logout-sub {
-    -fx-font-size: 10px;
-    -fx-text-fill: #d97706;
-    -fx-font-family: 'Inter', 'Segoe UI', sans-serif;
-}
-.sidebar-item-logout:hover .logout-title,
-.sidebar-item-logout:hover .logout-sub {
     -fx-text-fill: white;
 }
 
-/* ==== BOTÓN SALIR (ROJO - cerrar la app entera) ==== */
-.sidebar-item-salir {
-    -fx-background-color: #fef2f2;
-    -fx-background-radius: 12;
-    -fx-border-color: #fecaca;
-    -fx-border-width: 1.5;
-    -fx-border-radius: 12;
-    -fx-padding: 11 16;
+.sidebar-item-logout .logout-sub {
+    -fx-font-size: 10px;
+    -fx-text-fill: white;
+}
+
+
+/* ==========================================
+   CERRAR SESIÓN - DISEÑO MODERNO
+   ========================================== */
+
+.sidebar-item-logout {
+    -fx-background-color: linear-gradient(to right, #f59e0b, #d97706);
+    -fx-background-radius: 14;
+
+    -fx-border-color: transparent;
+    -fx-border-width: 1;
+    -fx-border-radius: 14;
+
+    -fx-padding: 12 14;
     -fx-cursor: hand;
     -fx-alignment: CENTER_LEFT;
-    -fx-effect: dropshadow(gaussian, rgba(0,0,0,0.03), 4, 0, 0, 1);
+
+    -fx-effect: dropshadow(
+        gaussian,
+        rgba(180, 83, 9, 0.20),
+        10, 0, 0, 3
+    );
 }
-.sidebar-item-salir:hover {
-    -fx-background-color: #dc2626;
-    -fx-border-color: #b91c1c;
-    -fx-effect: dropshadow(gaussian, rgba(220, 38, 38, 0.45), 14, 0, 0, 4);
+
+.sidebar-item-logout:hover {
+    -fx-background-color: linear-gradient(to right, #d97706, #b45309);
+
+    -fx-effect: dropshadow(
+        gaussian,
+        rgba(180, 83, 9, 0.35),
+        14, 0, 0, 4
+    );
+
     -fx-translate-y: -1;
 }
-.sidebar-item-salir:pressed {
-    -fx-background-color: #b91c1c;
+
+.sidebar-item-logout:pressed {
+    -fx-background-color: #92400e;
     -fx-translate-y: 0;
 }
+
+
+/* ICONO CERRAR SESIÓN */
+
+.logout-icon-container {
+    -fx-background-color: rgba(255,255,255,0.18);
+    -fx-background-radius: 11;
+
+    -fx-border-color: rgba(255,255,255,0.25);
+    -fx-border-width: 1;
+    -fx-border-radius: 11;
+}
+
+.logout-icon {
+    -fx-font-size: 23px;
+    -fx-font-weight: bold;
+    -fx-text-fill: white;
+}
+
+
+/* TEXTO CERRAR SESIÓN */
+
+.sidebar-item-logout .logout-title {
+    -fx-font-size: 13px;
+    -fx-font-weight: 800;
+    -fx-text-fill: white;
+
+    -fx-font-family: 'Inter', 'Segoe UI', sans-serif;
+}
+
+.sidebar-item-logout .logout-sub {
+    -fx-font-size: 10px;
+    -fx-font-weight: 500;
+    -fx-text-fill: #fff7ed;
+
+    -fx-font-family: 'Inter', 'Segoe UI', sans-serif;
+}
+
+
+/* ==========================================
+   SALIR - DISEÑO MODERNO
+   ========================================== */
+
+.sidebar-item-salir {
+    -fx-background-color: linear-gradient(to right, #ef4444, #dc2626);
+    -fx-background-radius: 14;
+
+    -fx-border-color: transparent;
+    -fx-border-width: 1;
+    -fx-border-radius: 14;
+
+    -fx-padding: 12 14;
+    -fx-cursor: hand;
+    -fx-alignment: CENTER_LEFT;
+
+    -fx-effect: dropshadow(
+        gaussian,
+        rgba(185, 28, 28, 0.20),
+        10, 0, 0, 3
+    );
+}
+
+.sidebar-item-salir:hover {
+    -fx-background-color: linear-gradient(to right, #dc2626, #b91c1c);
+
+    -fx-effect: dropshadow(
+        gaussian,
+        rgba(185, 28, 28, 0.35),
+        14, 0, 0, 4
+    );
+
+    -fx-translate-y: -1;
+}
+
+.sidebar-item-salir:pressed {
+    -fx-background-color: #991b1b;
+    -fx-translate-y: 0;
+}
+
+
+/* ICONO SALIR */
+
+.exit-icon-container {
+    -fx-background-color: rgba(255,255,255,0.18);
+    -fx-background-radius: 11;
+
+    -fx-border-color: rgba(255,255,255,0.25);
+    -fx-border-width: 1;
+    -fx-border-radius: 11;
+}
+
+.exit-icon {
+    -fx-font-size: 23px;
+    -fx-font-weight: bold;
+    -fx-text-fill: white;
+}
+
+
+/* TEXTO SALIR */
+
 .sidebar-item-salir .exit-title {
     -fx-font-size: 13px;
     -fx-font-weight: 800;
-    -fx-text-fill: #b91c1c;
+    -fx-text-fill: white;
+
     -fx-font-family: 'Inter', 'Segoe UI', sans-serif;
 }
+
 .sidebar-item-salir .exit-sub {
     -fx-font-size: 10px;
-    -fx-text-fill: #dc2626;
+    -fx-font-weight: 500;
+    -fx-text-fill: #fef2f2;
+
     -fx-font-family: 'Inter', 'Segoe UI', sans-serif;
 }
-.sidebar-item-salir:hover .exit-title,
-.sidebar-item-salir:hover .exit-sub {
-    -fx-text-fill: white;
-}
+
 
 /* ==== FOOTER DEL SIDEBAR ==== */
 .sidebar-footer {

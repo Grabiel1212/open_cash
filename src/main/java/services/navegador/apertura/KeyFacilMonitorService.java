@@ -1,5 +1,6 @@
 package services.navegador.apertura;
 
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
@@ -13,22 +14,9 @@ import com.google.gson.Gson;
 import helpers.MensajeHelper;
 import services.tunnel.TunnelConfig;
 
-/**
- * Monitor de ventas KeyFácil (page-level).
- *
- * Toda la configuración/conexión CDP se delega a TunnelConfig
- * (services.tunnel),
- * compartida con ChromePrintService. La lógica del monitor NO cambia.
- *
- * Se mantienen aquí:
- * - GSON → KeyFacilSession lo referencia como KeyFacilMonitorService.GSON
- * - appStartTime() → KeyFacilSession lo usa para filtrar logs viejos
- */
 public class KeyFacilMonitorService {
 
-    /** Delegado: KeyFacilSession usa KeyFacilMonitorService.GSON. */
     static final Gson GSON = TunnelConfig.GSON;
-
     private static final long APP_START_TIME = System.currentTimeMillis();
 
     static long appStartTime() {
@@ -40,6 +28,10 @@ public class KeyFacilMonitorService {
     private Thread worker;
 
     private final Map<String, KeyFacilSession> sessions = new ConcurrentHashMap<>();
+    private final Set<String> conectando = ConcurrentHashMap.newKeySet();
+    
+    // 🔧 FIX: Tiempo de espera para no saturar Chrome si el usuario rechaza la conexión
+    private final Map<String, Long> ultimoIntento = new ConcurrentHashMap<>();
 
     public KeyFacilMonitorService(VentaListenerService ventaListener) {
         this.ventaListener = ventaListener;
@@ -55,8 +47,7 @@ public class KeyFacilMonitorService {
         worker = new Thread(this::buclePrincipal, "KeyFacilMonitor");
         worker.setDaemon(true);
         worker.start();
-        MensajeHelper.info("🟢 Monitor KeyFacil iniciado (page-level, puerto "
-                + TunnelConfig.CDP_PROXY_PORT + ")");
+        MensajeHelper.info("🟢 Monitor KeyFacil iniciado (page-level, puerto " + TunnelConfig.CDP_PROXY_PORT + ")");
     }
 
     public void stop() {
@@ -67,6 +58,8 @@ public class KeyFacilMonitorService {
         for (KeyFacilSession s : sessions.values())
             s.close();
         sessions.clear();
+        conectando.clear();
+        ultimoIntento.clear();
         MensajeHelper.info("🛑 Monitor KeyFacil detenido");
     }
 
@@ -96,7 +89,6 @@ public class KeyFacilMonitorService {
                     avisoVacio = false;
                 }
 
-                // 1) Descartar sesiones muertas o cuya pestaña ya no existe
                 Set<String> idsActuales = new HashSet<>();
                 for (Map<String, Object> t : targets) {
                     Object id = t.get("id");
@@ -104,45 +96,93 @@ public class KeyFacilMonitorService {
                         idsActuales.add(id.toString());
                 }
 
+                // Limpiar sesiones muertas
                 Iterator<Map.Entry<String, KeyFacilSession>> it = sessions.entrySet().iterator();
                 while (it.hasNext()) {
                     Map.Entry<String, KeyFacilSession> e = it.next();
                     if (!idsActuales.contains(e.getKey()) || !e.getValue().isAlive()) {
-                        e.getValue().close();
+                        try { e.getValue().close(); } catch (Exception ignored) { }
                         it.remove();
                         System.out.println("🔴 Sesión cerrada: " + e.getKey());
                     }
                 }
 
-                // 2) Crear sesión para cada pestaña nueva de KeyFacil
+                // Limpiar mapa de intentos de pestañas que ya se cerraron
+                ultimoIntento.keySet().removeIf(id -> !idsActuales.contains(id));
+
+                // Crear sesión para pestañas nuevas o recuperar caídas
                 for (Map<String, Object> t : targets) {
                     Object type = t.get("type");
                     Object urlObj = t.get("url");
                     Object idObj = t.get("id");
                     Object wsObj = t.get("webSocketDebuggerUrl");
 
-                    if (type == null || urlObj == null || idObj == null || wsObj == null)
+                    if (type == null || urlObj == null || idObj == null)
                         continue;
                     if (!"page".equals(type.toString()))
                         continue;
                     if (!urlObj.toString().contains(TunnelConfig.KEYFACIL_HOST))
                         continue;
 
-                    String id = idObj.toString();
-                    if (sessions.containsKey(id))
-                        continue;
+                    final String id = idObj.toString();
 
-                    try {
-                        KeyFacilSession session = new KeyFacilSession(
-                                id, wsObj.toString(), ventaListener);
-                        sessions.put(id, session);
-                        session.start();
-                        System.out.println("🆕 Sesión creada: " + id.substring(0, 8)
-                                + " → " + urlObj);
-                    } catch (Exception e) {
-                        System.err.println("❌ No se pudo crear sesión " + id.substring(0, 8)
-                                + ": " + e.getMessage());
+                    // 🔧 FIX: Si Chrome cerró la depuración, el wsObj será null.
+                    // Avisamos en consola y esperamos a que el usuario recargue la página.
+                    if (wsObj == null) {
+                        Long last = ultimoIntento.get(id);
+                        long now = System.currentTimeMillis();
+                        if (last == null || now - last > 15000) {
+                            System.out.println("⚠️ La pestaña " + id.substring(0, 8) + " no tiene WebSocket. Recarga la página de KeyFacil.");
+                            ultimoIntento.put(id, now);
+                        }
+                        continue;
                     }
+
+                    if (sessions.containsKey(id)) continue;
+                    if (conectando.contains(id))  continue; 
+
+                    // 🔧 FIX: Backoff de 5 segundos si falló el intento anterior
+                    long now = System.currentTimeMillis();
+                    Long lastTry = ultimoIntento.get(id);
+                    if (lastTry != null && now - lastTry < 5000) continue; 
+                    ultimoIntento.put(id, now);
+
+                    conectando.add(id);
+                    final String fws  = wsObj.toString();
+                    final String furl = urlObj.toString();
+
+                    Thread connector = new Thread(() -> {
+                        try {
+                            String wsActual = fws;
+                            try {
+                                List<Map<String, Object>> fresh = TunnelConfig.obtenerTargets();
+                                for (Map<String, Object> ft : fresh) {
+                                    if (id.equals(String.valueOf(ft.get("id")))) {
+                                        Object nw = ft.get("webSocketDebuggerUrl");
+                                        if (nw != null) wsActual = nw.toString();
+                                        break;
+                                    }
+                                }
+                            } catch (Exception ignored) { }
+
+                            KeyFacilSession session = new KeyFacilSession(id, wsActual, ventaListener);
+                            sessions.put(id, session);
+                            try {
+                                session.start();
+                            } catch (Exception se) {
+                                sessions.remove(id);
+                                try { session.close(); } catch (Exception ignored) { }
+                                throw se;
+                            }
+                            System.out.println("🆕 Sesión creada: " + id.substring(0, 8) + " → " + furl);
+                        } catch (Exception ex) {
+                            System.err.println("❌ No se pudo crear sesión " + id.substring(0, 8) + ": " + ex.getMessage());
+                        } finally {
+                            conectando.remove(id);
+                        }
+                    }, "Conn-" + id.substring(0, 8));
+                    connector.setDaemon(true);
+                    connector.start();
                 }
 
                 Thread.sleep(1000);
@@ -157,6 +197,8 @@ public class KeyFacilMonitorService {
             for (KeyFacilSession s : sessions.values())
                 s.close();
             sessions.clear();
+            conectando.clear();
+            ultimoIntento.clear();
         }
     }
 
@@ -164,6 +206,7 @@ public class KeyFacilMonitorService {
         MensajeHelper.info(
                 "Abre esta URL en tu Chrome:\n" +
                         TunnelConfig.URL_NUEVA_VENTA + "\n\n" +
-                        "El monitor se enganchará automáticamente.");
+                        "El monitor se enganchará automáticamente.\n\n" +
+                        "⚠️ IMPORTANTE: Si sale el aviso 'CDP Bridge comenzó a depurar', por favor IGNÓRALO o dale ACEPTAR. Si le das a 'Cancelar', deberás recargar la página.");
     }
 }

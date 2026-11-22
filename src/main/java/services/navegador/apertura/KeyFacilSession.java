@@ -14,6 +14,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 
 import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
@@ -28,6 +29,9 @@ class KeyFacilSession {
 
     private static final int HOOK_MAX_INTENTOS = 20;
     private static final long HOOK_RETRY_MS = 500;
+
+    private static final int  ATTACH_MAX_INTENTOS = 15;
+    private static final long ATTACH_RETRY_MS     = 400;
 
     static final ExecutorService VENTA_EXECUTOR = Executors.newFixedThreadPool(4, r -> {
         Thread t = new Thread(r, "VentaProc");
@@ -48,8 +52,11 @@ class KeyFacilSession {
     private final Map<Integer, CompletableFuture<Map<String, Object>>> futures = new ConcurrentHashMap<>();
     private final AtomicBoolean alive = new AtomicBoolean(true);
     private final AtomicBoolean inyectando = new AtomicBoolean(false);
-    private volatile String sessionId = null;
 
+    private final AtomicBoolean resetPolling = new AtomicBoolean(false);
+    private final AtomicLong    ultimoT     = new AtomicLong(0L);
+
+    private volatile String sessionId = null;
     private Thread worker;
 
     KeyFacilSession(String tabId, String wsUrl, VentaListenerService ventaListener) throws Exception {
@@ -60,17 +67,9 @@ class KeyFacilSession {
                 .get(5000, TimeUnit.MILLISECONDS);
     }
 
-    boolean isAlive() {
-        return alive.get();
-    }
-
-    String getTabId() {
-        return tabId;
-    }
-
-    String shortId() {
-        return tabId.substring(0, Math.min(8, tabId.length()));
-    }
+    boolean isAlive()  { return alive.get(); }
+    String  getTabId() { return tabId; }
+    String  shortId()  { return tabId.substring(0, Math.min(8, tabId.length())); }
 
     void start() {
         worker = new Thread(this::loop, "Cdp-" + shortId());
@@ -117,12 +116,13 @@ class KeyFacilSession {
             System.err.println("🔴 [" + shortId() + "] WS error: " + error);
             failAll(error);
         }
+    }
 
-        private void failAll(Throwable err) {
-            for (CompletableFuture<Map<String, Object>> f : futures.values())
-                f.completeExceptionally(err);
-            futures.clear();
-        }
+    // 🔧 FIX: Método movido a la clase principal para ser accesible desde handleMessage y WsListener
+    private void failAll(Throwable err) {
+        for (CompletableFuture<Map<String, Object>> f : futures.values())
+            f.completeExceptionally(err);
+        futures.clear();
     }
 
     @SuppressWarnings("unchecked")
@@ -149,6 +149,15 @@ class KeyFacilSession {
         if (!(methodObj instanceof String method))
             return;
 
+        // 🔧 FIX: Si el usuario presiona "Cancelar" en la alerta de Chrome, 
+        // Chrome envía este evento y debemos cerrar la sesión para que el Monitor la recree.
+        if ("Target.detachedFromTarget".equals(method)) {
+            System.out.println("🔴 [" + shortId() + "] CDP desvinculado (Posible clic en Cancelar). Forzando reconexión...");
+            alive.set(false);
+            failAll(new RuntimeException("Target detached by user/browser"));
+            return;
+        }
+
         if ("Runtime.consoleAPICalled".equals(method)) {
             Object p = parsed.get("params");
             if (p instanceof Map<?, ?> params) {
@@ -159,17 +168,50 @@ class KeyFacilSession {
 
         if ("Runtime.executionContextCreated".equals(method)) {
             inyectarHookAsync();
+            return;
+        }
+
+        if ("Page.frameNavigated".equals(method)) {
+            Object p = parsed.get("params");
+            if (p instanceof Map<?, ?> params) {
+                Object frame = params.get("frame");
+                if (frame instanceof Map<?, ?> frameMap) {
+                    if (frameMap.get("parentId") == null) {
+                        resetPolling.set(true);
+                    }
+                }
+            }
+            return;
         }
     }
 
     private void loop() {
-        try {
-            this.sessionId = forzarAdjuntarTarget();
-            if (sessionId == null) {
-                System.err.println("❌ [" + shortId() + "] attach falló");
-                alive.set(false);
+        String sid = null;
+        for (int intento = 1; intento <= ATTACH_MAX_INTENTOS && alive.get(); intento++) {
+            try {
+                sid = forzarAdjuntarTarget();
+                if (sid != null) break;
+            } catch (Exception ignored) { }
+            try {
+                Thread.sleep(ATTACH_RETRY_MS);
+            } catch (InterruptedException ie) {
                 return;
             }
+        }
+
+        if (sid == null) {
+            System.err.println("❌ [" + shortId() + "] attach falló tras " + ATTACH_MAX_INTENTOS + " intentos");
+            alive.set(false);
+            return;
+        }
+        this.sessionId = sid;
+
+        try {
+            try {
+                Map<String, Object> p = new LinkedHashMap<>();
+                p.put("discover", true);
+                enviar("Target.setDiscoverTargets", p, 2000);
+            } catch (Exception ignored) { }
 
             Map<String, Object> resp = enviar("Runtime.enable", new LinkedHashMap<>(), 3000);
             if (resp.get("error") != null) {
@@ -183,11 +225,9 @@ class KeyFacilSession {
                 Map<String, Object> sp = new LinkedHashMap<>();
                 sp.put("source", KeyFacilScripts.CONSOLE_HOOK);
                 enviar("Page.addScriptToEvaluateOnNewDocument", sp, 3000);
-            } catch (Exception ignored) {
-            }
+            } catch (Exception ignored) { }
 
             System.out.println("✅ [" + shortId() + "] Sesión lista");
-
         } catch (Exception e) {
             System.err.println("❌ [" + shortId() + "] init: " + e.getMessage());
             alive.set(false);
@@ -280,15 +320,18 @@ class KeyFacilSession {
 
     @SuppressWarnings("unchecked")
     private void loopPolling() {
-        // 🎯 Solo logs posteriores al arranque de la app.
-        // Nunca procesa ventas viejas del buffer, sin importar cuándo reconectes.
-        final long base = KeyFacilMonitorService.appStartTime();
-        long ultimoT = base;
+        ultimoT.set(KeyFacilMonitorService.appStartTime());
+        int fallosConsecutivos = 0; // 🔧 FIX: Para evitar conexiones zombie
 
         while (alive.get() && !Thread.currentThread().isInterrupted()) {
             try {
+                if (resetPolling.getAndSet(false)) {
+                    ultimoT.set(0L);
+                }
+
+                long u = ultimoT.get();
                 String expr = "JSON.stringify((window.__keyfacilLogs||[]).filter(function(e){" +
-                        "if (!e || e.t<=" + ultimoT + " || !e.a) return false;" +
+                        "if (!e || e.t<=" + u + " || !e.a) return false;" +
                         "return e.a.some(function(x){" +
                         "  if (typeof x!=='string') return false;" +
                         "  return x.toUpperCase().indexOf('PROCESANDO')>=0" +
@@ -300,21 +343,27 @@ class KeyFacilSession {
                 params.put("returnByValue", true);
 
                 Map<String, Object> resp = enviar("Runtime.evaluate", params, 3000);
-                if (resp.get("error") != null)
+                if (resp.get("error") != null) {
+                    fallosConsecutivos++;
+                    if (fallosConsecutivos >= 5) {
+                        System.err.println("⚠️ [" + shortId() + "] 5 fallos seguidos en polling. Matando sesión...");
+                        alive.set(false);
+                        break;
+                    }
+                    Thread.sleep(500);
                     continue;
+                }
+
+                fallosConsecutivos = 0; // Se recuperó exitosamente
 
                 Map<String, Object> result = (Map<String, Object>) resp.get("result");
-                if (result == null)
-                    continue;
+                if (result == null) continue;
                 Map<String, Object> inner = (Map<String, Object>) result.get("result");
-                if (inner == null)
-                    continue;
+                if (inner == null) continue;
 
                 Object val = inner.get("value");
-                if (!(val instanceof String json))
-                    continue;
-                if (json.isBlank() || "[]".equals(json))
-                    continue;
+                if (!(val instanceof String json)) continue;
+                if (json.isBlank() || "[]".equals(json)) continue;
 
                 System.out.println("📡 [" + shortId() + "] Venta detectada");
 
@@ -323,8 +372,8 @@ class KeyFacilSession {
                 for (Map<String, Object> log : logs) {
                     Object tObj = log.get("t");
                     long t = (tObj instanceof Number) ? ((Number) tObj).longValue() : 0;
-                    if (t > ultimoT)
-                        ultimoT = t;
+                    if (t > ultimoT.get())
+                        ultimoT.set(t);
 
                     Object arr = log.get("a");
                     if (arr instanceof java.util.List<?> l) {
@@ -335,7 +384,13 @@ class KeyFacilSession {
                             processor.procesarDesdePolling(strs);
                     }
                 }
-            } catch (Exception ignored) {
+            } catch (Exception e) {
+                fallosConsecutivos++;
+                if (fallosConsecutivos >= 5) {
+                    System.err.println("⚠️ [" + shortId() + "] Error fatal de comunicación en polling.");
+                    alive.set(false);
+                    break;
+                }
             }
 
             try {
@@ -398,15 +453,9 @@ class KeyFacilSession {
 
                 Map<String, Object> resp = enviar("Runtime.callFunctionOn", params, 3000);
                 Map<String, Object> result = (Map<String, Object>) resp.get("result");
-                if (result == null) {
-                    callback.accept(null);
-                    return;
-                }
+                if (result == null) { callback.accept(null); return; }
                 Map<String, Object> inner = (Map<String, Object>) result.get("result");
-                if (inner == null) {
-                    callback.accept(null);
-                    return;
-                }
+                if (inner == null) { callback.accept(null); return; }
                 Object value = inner.get("value");
                 callback.accept(value != null ? value.toString() : null);
             } catch (Exception e) {
@@ -421,7 +470,6 @@ class KeyFacilSession {
             worker.interrupt();
         try {
             ws.sendClose(WebSocket.NORMAL_CLOSURE, "done");
-        } catch (Exception ignored) {
-        }
+        } catch (Exception ignored) { }
     }
 }

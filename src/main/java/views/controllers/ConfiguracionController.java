@@ -50,8 +50,6 @@ public class ConfiguracionController {
         this.onCerrar = r;
     }
 
-    private boolean ajustandoToggles = false;
-
     @FXML
     public void initialize() {
         // Iconos
@@ -60,16 +58,11 @@ public class ConfiguracionController {
         Icons.setImageIcons(imgImpresionInteligente, "icons/", "boleto.png", 22);
         Icons.setImageIcons(imgModuloPapelBond, "icons/", "boleto.png", 24);
 
-        // Leer estado real desde prefs
-        boolean modoActivo = ModoInteligentePrefs.isModoInteligenteActivo();
+        // 🔓 Leer estado real desde prefs SIN exclusión mutua
+        // Ambos modos pueden estar activos a la vez.
+        boolean modoActivo  = ModoInteligentePrefs.isModoInteligenteActivo();
         boolean printActivo = ModoInteligentePrefs.isImpresionInteligenteActiva();
         boolean papelActivo = ModoInteligentePrefs.isModuloPapelBondActivo();
-
-        // Regla: Modo Inteligente y Impresión Inteligente nunca ambos
-        if (modoActivo && printActivo) {
-            printActivo = false;
-            ModoInteligentePrefs.setImpresionInteligenteActiva(false);
-        }
 
         switchModoInteligente.setSelected(modoActivo);
         actualizarTexto(switchModoInteligente);
@@ -95,42 +88,18 @@ public class ConfiguracionController {
     }
 
     // =====================================================
-    // TOGGLES
+    // TOGGLES — independientes entre sí
     // =====================================================
     @FXML
     private void toggleModoInteligente() {
-        if (ajustandoToggles)
-            return;
-        if (switchModoInteligente.isSelected()) {
-            ajustandoToggles = true;
-            try {
-                if (switchImpresionInteligente.isSelected()) {
-                    switchImpresionInteligente.setSelected(false);
-                    actualizarTexto(switchImpresionInteligente);
-                }
-            } finally {
-                ajustandoToggles = false;
-            }
-        }
         actualizarTexto(switchModoInteligente);
+        System.out.println("🔧 [UI] Modo Inteligente → " + switchModoInteligente.isSelected());
     }
 
     @FXML
     private void toggleImpresionInteligente() {
-        if (ajustandoToggles)
-            return;
-        if (switchImpresionInteligente.isSelected()) {
-            ajustandoToggles = true;
-            try {
-                if (switchModoInteligente.isSelected()) {
-                    switchModoInteligente.setSelected(false);
-                    actualizarTexto(switchModoInteligente);
-                }
-            } finally {
-                ajustandoToggles = false;
-            }
-        }
         actualizarTexto(switchImpresionInteligente);
+        System.out.println("🔧 [UI] Impresión Inteligente → " + switchImpresionInteligente.isSelected());
     }
 
     @FXML
@@ -149,47 +118,33 @@ public class ConfiguracionController {
     @FXML
     private void guardar() {
 
-        boolean modo = switchModoInteligente.isSelected();
+        boolean modo  = switchModoInteligente.isSelected();
         boolean print = switchImpresionInteligente.isSelected();
         boolean papel = switchModuloPapelBond.isSelected();
 
-        // Evitar que ambos modos estén activos
-        // Sincronizar CDP Tunnel según los dos modos
-        if (modo || print) {
-            TunnelService.iniciar();
-        } else {
-            TunnelService.detener();
-        }
-        // Guardar preferencias
+        // 1) Guardar preferencias (sin exclusión mutua)
         ModoInteligentePrefs.setModoInteligenteActivo(modo);
         ModoInteligentePrefs.setImpresionInteligenteActiva(print);
         ModoInteligentePrefs.setModuloPapelBondActivo(papel);
 
-        // =========================================
-        // SINCRONIZAR CDP TUNNEL
-        // =========================================
-
+        // 2) Sincronizar CDP Tunnel (basta con que UNO esté activo)
         boolean tunnelDebeEstarActivo = modo || print;
-
         if (tunnelDebeEstarActivo) {
-
             System.out.println("CDP Tunnel: ENCENDIENDO...");
-
             TunnelService.iniciar();
-
         } else {
-
             System.out.println("CDP Tunnel: APAGANDO...");
-
             TunnelService.detener();
         }
 
+        // 3) Log de estado
         System.out.println("Guardado:");
         System.out.println("Modo Inteligente = " + modo);
         System.out.println("Impresión Inteligente = " + print);
         System.out.println("Módulo Papel Bond = " + papel);
         System.out.println("CDP Tunnel = " + tunnelDebeEstarActivo);
 
+        // 4) Callbacks
         if (onGuardado != null) {
             onGuardado.run();
         }

@@ -82,7 +82,7 @@
                    styleClass="module-titulo"/>
             <Label text="BETA" styleClass="badge-beta"/>
         </HBox>
-        <Label text="Imprime el comprobante automáticamente :aún no es 100% efectiva."
+        <Label text="Muestra el imprimir del comprobante automáticamente "
                wrapText="true"
                styleClass="module-descripcion"/>
     </VBox>
