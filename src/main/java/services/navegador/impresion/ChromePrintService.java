@@ -21,20 +21,33 @@ import services.cash.ConfigManagerDB;
 import services.tunnel.TunnelConfig;
 
 /**
- * ChromePrintService multi-pestaña.
+ * ChromePrintService multi-pestaña (v5).
  *
- * Mantiene UNA PrintSession por cada pestaña de KeyFácil abierta.
- * Cada sesión tiene su propio WebSocket, sessionId, detector inyectado
- * y debounce de impresión. Así funciona con 1, 3, 5 o N pestañas.
+ * - NO usa Runtime.enable (el polling no lo necesita; evitaba saturar el puente con los logs del ERP).
+ * - NO hace Target.detachFromTarget al apagar: cerrar el WS ya desvincula, sin afectar
+ *   a la sesión de apertura de caja en la misma pestaña.
+ * - Un evento de desvinculación solo cierra la sesión si es de SU sessionId.
+ * - Una pestaña se considera cerrada tras varias lecturas seguidas sin verla (no por un fallo puntual).
+ * - Si el poll recibe "sesión inexistente" se cierra para recrearla; los timeouts se toleran más.
  */
 public class ChromePrintService {
 
-    private static final long REINJECT_MS = 20_000;
+    private static final String POLL_EXPR = "(function(){"
+            + "var q=window.__kfPrintQueue||[];window.__kfPrintQueue=[];"
+            + "return JSON.stringify({ok:window.__kfDetectorV===" + ChromePrintDetectorScript.VERSION + ",n:q.length});"
+            + "})()";
+
+    private static final long POLL_MS = 400;
+    private static final int POLL_MAX_FALLOS = 8;
+    private static final long BACKOFF_MS = 3000;
+    private static final int AUSENCIAS_PARA_CERRAR = 3;
 
     private final ConfigManagerDB configManager;
     private final AtomicBoolean running = new AtomicBoolean(false);
     private final Map<String, PrintSession> sessions = new ConcurrentHashMap<>();
     private final Set<String> conectando = ConcurrentHashMap.newKeySet();
+    private final Map<String, Long> ultimoIntento = new ConcurrentHashMap<>();
+    private final Map<String, Integer> ausencias = new ConcurrentHashMap<>();
 
     private Thread worker;
     private volatile long lastPreviewPrintTs = 0;
@@ -56,16 +69,27 @@ public class ChromePrintService {
         MensajeHelper.info("🖨️ ChromePrintService iniciado (túnel CDP " + TunnelConfig.CDP_BASE + ")");
     }
 
+    /** Apaga el servicio Y limpia las pestañas. Bloquea hasta terminar la limpieza. */
     public void stop() {
-        if (!running.compareAndSet(true, false))
-            return;
+        boolean estabaCorriendo = running.compareAndSet(true, false);
         if (worker != null)
             worker.interrupt();
-        for (PrintSession s : sessions.values())
-            s.cerrarWs();
-        sessions.clear();
+        cerrarTodasLasSesiones();
         conectando.clear();
-        MensajeHelper.info("🛑 ChromePrintService detenido");
+        ultimoIntento.clear();
+        ausencias.clear();
+        if (estabaCorriendo)
+            MensajeHelper.info("🛑 ChromePrintService detenido");
+    }
+
+    private void cerrarTodasLasSesiones() {
+        for (PrintSession s : sessions.values()) {
+            try {
+                s.cerrar();
+            } catch (Exception ignored) {
+            }
+        }
+        sessions.clear();
     }
 
     public void abrirNavegador() {
@@ -100,76 +124,111 @@ public class ChromePrintService {
             while (running.get()) {
                 try {
                     List<Map<String, Object>> pestanas = TunnelConfig.pestanasKeyFacil();
+                    if (!running.get())
+                        break;
 
                     Set<String> idsActuales = new HashSet<>();
-                    for (Map<String, Object> t : pestanas) {
-                        Object id = t.get("id");
-                        if (id != null)
-                            idsActuales.add(id.toString());
+                    if (pestanas != null) {
+                        for (Map<String, Object> t : pestanas) {
+                            Object id = t.get("id");
+                            if (id != null)
+                                idsActuales.add(id.toString());
+                        }
                     }
 
-                    // 1) Limpiar sesiones muertas o de pestañas que ya no existen
+                    // 1) Limpiar sesiones caídas o de pestañas ausentes VARIAS lecturas seguidas
                     Iterator<Map.Entry<String, PrintSession>> it = sessions.entrySet().iterator();
                     while (it.hasNext()) {
                         Map.Entry<String, PrintSession> e = it.next();
+                        String key = e.getKey();
                         PrintSession ps = e.getValue();
-                        if (!idsActuales.contains(e.getKey()) || !ps.wsAlive) {
+
+                        boolean presente = idsActuales.contains(key);
+                        int aus = 0;
+                        if (presente)
+                            ausencias.remove(key);
+                        else
+                            aus = ausencias.merge(key, 1, Integer::sum);
+
+                        if ((!presente && aus >= AUSENCIAS_PARA_CERRAR) || !ps.wsAlive) {
                             ps.cerrarWs();
                             it.remove();
+                            ausencias.remove(key);
                             System.out.println("🔴 Print session cerrada: " + ps.shortId());
                         }
                     }
 
-                    // 2) Conectar pestañas nuevas (en hilo aparte, no bloquea el loop)
-                    for (Map<String, Object> t : pestanas) {
-                        Object type = t.get("type");
-                        Object urlObj = t.get("url");
-                        Object idObj = t.get("id");
-                        if (type == null || urlObj == null || idObj == null)
-                            continue;
-                        if (!"page".equals(type.toString()))
-                            continue;
-                        if (!urlObj.toString().contains(TunnelConfig.KEYFACIL_HOST))
-                            continue;
+                    ultimoIntento.keySet().removeIf(id -> !idsActuales.contains(id));
+                    ausencias.keySet().removeIf(id -> !sessions.containsKey(id));
 
-                        final String id = idObj.toString();
-                        if (sessions.containsKey(id))
-                            continue;
-                        if (conectando.contains(id))
-                            continue;
+                    // 2) Conectar pestañas nuevas / recuperar caídas (hilo aparte)
+                    if (pestanas != null) {
+                        for (Map<String, Object> t : pestanas) {
+                            if (!running.get())
+                                break;
+                            Object type = t.get("type");
+                            Object urlObj = t.get("url");
+                            Object idObj = t.get("id");
+                            if (type == null || urlObj == null || idObj == null)
+                                continue;
+                            if (!"page".equals(type.toString()))
+                                continue;
+                            if (!urlObj.toString().contains(TunnelConfig.KEYFACIL_HOST))
+                                continue;
 
-                        conectando.add(id);
-                        final String furl = urlObj.toString();
-                        Thread connector = new Thread(() -> {
-                            try {
-                                PrintSession ps = new PrintSession(id);
-                                ps.conectar();
-                                sessions.put(id, ps);
-                                ps.inyectarDetector();
-                                ps.lastInject = System.currentTimeMillis();
-                                System.out.println("🖨️ Print session creada: "
-                                        + ps.shortId() + " → " + furl);
-                            } catch (Exception ex) {
-                                System.err.println("❌ No se pudo conectar print session "
-                                        + id.substring(0, 8) + ": " + ex.getMessage());
-                            } finally {
-                                conectando.remove(id);
-                            }
-                        }, "PrintConn-" + id.substring(0, 8));
-                        connector.setDaemon(true);
-                        connector.start();
-                    }
+                            final String id = idObj.toString();
+                            if (sessions.containsKey(id))
+                                continue;
+                            if (conectando.contains(id))
+                                continue;
 
-                    // 3) Re-inyectar detector periódicamente en cada sesión viva
-                    long now = System.currentTimeMillis();
-                    for (PrintSession ps : sessions.values()) {
-                        if (ps.wsAlive && now - ps.lastInject > REINJECT_MS) {
-                            ps.inyectarDetector();
-                            ps.lastInject = now;
+                            long ahora = System.currentTimeMillis();
+                            Long prev = ultimoIntento.get(id);
+                            if (prev != null && ahora - prev < BACKOFF_MS)
+                                continue;
+                            ultimoIntento.put(id, ahora);
+
+                            conectando.add(id);
+                            final String furl = urlObj.toString();
+                            Thread connector = new Thread(() -> {
+                                PrintSession ps = null;
+                                try {
+                                    ps = new PrintSession(id);
+                                    ps.conectar();
+
+                                    if (!running.get()) {
+                                        ps.cerrar();
+                                        return;
+                                    }
+                                    sessions.put(id, ps);
+                                    if (!running.get()) {
+                                        sessions.remove(id);
+                                        ps.cerrar();
+                                        return;
+                                    }
+
+                                    ps.iniciar();
+
+                                    if (!running.get()) {
+                                        sessions.remove(id);
+                                        ps.cerrar();
+                                        return;
+                                    }
+                                    System.out.println("🖨️ Print session creada: "
+                                            + ps.shortId() + " → " + furl);
+                                } catch (Exception ex) {
+                                    System.err.println("❌ No se pudo conectar print session "
+                                            + id.substring(0, 8) + ": " + ex.getMessage());
+                                } finally {
+                                    conectando.remove(id);
+                                }
+                            }, "PrintConn-" + id.substring(0, 8));
+                            connector.setDaemon(true);
+                            connector.start();
                         }
                     }
 
-                    // 4) Fallback Ctrl+P manual
+                    // 3) Fallback Ctrl+P manual
                     detectarYForzarImpresionTicket();
 
                     Thread.sleep(1000);
@@ -188,10 +247,10 @@ public class ChromePrintService {
             MensajeHelper.error("Error en ChromePrintService: " + e.getMessage(), e);
         } finally {
             running.set(false);
-            for (PrintSession s : sessions.values())
-                s.cerrarWs();
-            sessions.clear();
+            cerrarTodasLasSesiones();
             conectando.clear();
+            ultimoIntento.clear();
+            ausencias.clear();
         }
     }
 
@@ -227,6 +286,8 @@ public class ChromePrintService {
     private void detectarYForzarImpresionTicket() {
         try {
             List<Map<String, Object>> targets = TunnelConfig.obtenerTargets();
+            if (targets == null)
+                return;
             boolean hayPreview = false;
             for (Map<String, Object> t : targets) {
                 Object url = t.get("url");
@@ -241,6 +302,8 @@ public class ChromePrintService {
                 }
             }
             if (!hayPreview)
+                return;
+            if (!running.get())
                 return;
 
             long now = System.currentTimeMillis();
@@ -258,7 +321,8 @@ public class ChromePrintService {
                 }
             }
             if (elegida != null) {
-                elegida.imprimirTicket80mm();
+                final PrintSession fe = elegida;
+                new Thread(fe::imprimirTicket80mm, "PrintPreview-" + fe.shortId()).start();
             } else {
                 System.err.println("⚠️ No hay sesión viva para imprimir preview.");
             }
@@ -270,7 +334,10 @@ public class ChromePrintService {
 
     private void cerrarPestanasPreview() {
         try {
-            for (Map<String, Object> t : TunnelConfig.obtenerTargets()) {
+            List<Map<String, Object>> targets = TunnelConfig.obtenerTargets();
+            if (targets == null)
+                return;
+            for (Map<String, Object> t : targets) {
                 Object url = t.get("url");
                 Object id = t.get("id");
                 Object type = t.get("type");
@@ -386,11 +453,16 @@ public class ChromePrintService {
         final String tabId;
         volatile WebSocket ws;
         volatile boolean wsAlive = false;
+        volatile boolean detenida = false;
         volatile String sessionId = null;
-        volatile long lastInject = 0;
+        volatile String scriptId = null;
         volatile long lastPrintTs = 0;
         final AtomicInteger idGen = new AtomicInteger(0);
         final Map<Integer, CompletableFuture<Map<String, Object>>> futures = new ConcurrentHashMap<>();
+
+        private final Object injLock = new Object();
+        private final Object cierreLock = new Object();
+        private boolean cerrada = false;
 
         PrintSession(String tabId) {
             this.tabId = tabId;
@@ -401,40 +473,104 @@ public class ChromePrintService {
         }
 
         void conectar() throws Exception {
-            String wsUrl = TunnelConfig.buscarWsUrlDePestana(tabId);
-            if (wsUrl == null)
-                throw new RuntimeException("No hay wsUrl para " + shortId());
-
-            WebSocket socket = TunnelConfig.HTTP.newWebSocketBuilder()
-                    .buildAsync(URI.create(wsUrl), new WsListener(this))
-                    .get(5000, TimeUnit.MILLISECONDS);
-
-            this.ws = socket;
-            this.wsAlive = true;
-
-            Map<String, Object> attach = new LinkedHashMap<>();
-            attach.put("targetId", tabId);
-            attach.put("flatten", true);
-            Map<String, Object> attachResp = enviar("Target.attachToTarget", attach, 3000);
-
-            @SuppressWarnings("unchecked")
-            Map<String, Object> attachResult = (Map<String, Object>) attachResp.get("result");
-            if (attachResult == null || !(attachResult.get("sessionId") instanceof String sid)) {
-                throw new RuntimeException("Target.attachToTarget no devolvió sessionId");
-            }
-            this.sessionId = sid;
-
-            enviar("Runtime.enable", new LinkedHashMap<>(), 3000);
             try {
-                enviar("Page.enable", new LinkedHashMap<>(), 3000);
+                String wsUrl = TunnelConfig.buscarWsUrlDePestana(tabId);
+                if (wsUrl == null)
+                    throw new RuntimeException("No hay wsUrl para " + shortId());
+
+                WebSocket socket = TunnelConfig.HTTP.newWebSocketBuilder()
+                        .buildAsync(URI.create(wsUrl), new WsListener(this))
+                        .get(5000, TimeUnit.MILLISECONDS);
+
+                this.ws = socket;
+                this.wsAlive = true;
+
+                Map<String, Object> attach = new LinkedHashMap<>();
+                attach.put("targetId", tabId);
+                attach.put("flatten", true);
+                Map<String, Object> attachResp = enviar("Target.attachToTarget", attach, 3000);
+
+                @SuppressWarnings("unchecked")
+                Map<String, Object> attachResult = (Map<String, Object>) attachResp.get("result");
+                if (attachResult == null || !(attachResult.get("sessionId") instanceof String sid)) {
+                    throw new RuntimeException("Target.attachToTarget no devolvió sessionId");
+                }
+                this.sessionId = sid;
+
+                // Sin Runtime.enable: el polling usa Runtime.evaluate, que no lo necesita.
+                try {
+                    enviar("Page.enable", new LinkedHashMap<>(), 3000);
+                } catch (Exception ignored) {
+                }
+
+                System.out.println("✅ Print session lista: " + shortId()
+                        + " (session " + sid.substring(0, Math.min(8, sid.length())) + ")");
+            } catch (Exception e) {
+                cerrarWs();
+                throw e;
+            }
+        }
+
+        /** Instala el detector en documentos nuevos, lo inyecta ahora y arranca el polling. */
+        @SuppressWarnings("unchecked")
+        void iniciar() {
+            try {
+                Map<String, Object> sp = new LinkedHashMap<>();
+                sp.put("source", ChromePrintDetectorScript.SCRIPT);
+                Map<String, Object> r = enviar("Page.addScriptToEvaluateOnNewDocument", sp, 3000);
+                Object res = r.get("result");
+                if (res instanceof Map<?, ?> m && m.get("identifier") instanceof String s)
+                    scriptId = s;
             } catch (Exception ignored) {
             }
+            inyectarDetector();
 
-            System.out.println("✅ Print session lista: " + shortId()
-                    + " (session " + sid.substring(0, Math.min(8, sid.length())) + ")");
+            if (detenida)
+                return;
+            Thread t = new Thread(this::loopPolling, "PrintPoll-" + shortId());
+            t.setDaemon(true);
+            t.start();
+            System.out.println("📡 [" + shortId() + "] Polling de impresión iniciado");
+        }
+
+        /** Cierre COMPLETO: desinstala el detector del navegador y luego cierra el WS. Idempotente. */
+        void cerrar() {
+            synchronized (cierreLock) {
+                if (cerrada)
+                    return;
+                cerrada = true;
+                detenida = true;
+                if (wsAlive && sessionId != null)
+                    desinstalar();
+                cerrarWs();
+            }
+        }
+
+        /** Best-effort: deja la pestaña como si el servicio nunca hubiera existido. Sin detach explícito. */
+        private void desinstalar() {
+            synchronized (injLock) {
+                try {
+                    if (scriptId != null) {
+                        Map<String, Object> p = new LinkedHashMap<>();
+                        p.put("identifier", scriptId);
+                        enviar("Page.removeScriptToEvaluateOnNewDocument", p, 1500);
+                    }
+                } catch (Exception ignored) {
+                }
+                try {
+                    Map<String, Object> p = new LinkedHashMap<>();
+                    p.put("expression", ChromePrintDetectorScript.UNINSTALL);
+                    p.put("returnByValue", true);
+                    enviar("Runtime.evaluate", p, 2000);
+                    System.out.println("🧹 [" + shortId() + "] Detector de impresión DESINSTALADO");
+                } catch (Exception e) {
+                    System.err.println("⚠️ [" + shortId() + "] no se pudo desinstalar detector: " + e.getMessage());
+                }
+            }
         }
 
         void cerrarWs() {
+            detenida = true;
             wsAlive = false;
             WebSocket w = ws;
             ws = null;
@@ -444,11 +580,18 @@ public class ChromePrintService {
                 } catch (Exception ignored) {
                 }
             }
+            failAll(new RuntimeException("Sesión cerrada"));
+        }
+
+        void failAll(Throwable err) {
+            for (CompletableFuture<Map<String, Object>> f : futures.values())
+                f.completeExceptionally(err);
             futures.clear();
         }
 
         Map<String, Object> enviar(String metodo, Map<String, Object> params, int timeoutMs) throws Exception {
-            if (!wsAlive || ws == null)
+            WebSocket socket = ws;
+            if (!wsAlive || socket == null)
                 throw new RuntimeException("WS no conectado");
 
             int id = idGen.incrementAndGet();
@@ -464,7 +607,7 @@ public class ChromePrintService {
                 cmd.put("sessionId", sessionId);
             }
 
-            ws.sendText(TunnelConfig.GSON.toJson(cmd), true).whenComplete((w, err) -> {
+            socket.sendText(TunnelConfig.GSON.toJson(cmd), true).whenComplete((w, err) -> {
                 if (err != null) {
                     wsAlive = false;
                     CompletableFuture<Map<String, Object>> f = futures.remove(id);
@@ -483,128 +626,101 @@ public class ChromePrintService {
 
         @SuppressWarnings("unchecked")
         void inyectarDetector() {
-            String script = """
-                    (function() {
-                        try {
-                            var HOST_OK = 'keyfacil-erp.vitekey.com';
-                            var HASH_OK = '/ventas/nuevo';
-                            var MARK    = 'data-kf-print-clicked';
-                            var VENTA_WINDOW_MS = 60000;
+            synchronized (injLock) {
+                if (detenida)
+                    return;
+                try {
+                    Map<String, Object> params = new LinkedHashMap<>();
+                    params.put("expression", ChromePrintDetectorScript.SCRIPT);
+                    params.put("awaitPromise", false);
+                    Map<String, Object> resp = enviar("Runtime.evaluate", params, 3000);
 
-                            if (window.__kfPrintObserver) {
-                                try { window.__kfPrintObserver.disconnect(); } catch (e) {}
-                                window.__kfPrintObserver = null;
-                            }
-                            if (window.__kfPrintHashHandler) {
-                                try { window.removeEventListener('hashchange', window.__kfPrintHashHandler); } catch (e) {}
-                                window.__kfPrintHashHandler = null;
-                            }
-
-                            var metodos = ['log','info','warn','error','debug'];
-                            for (var k = 0; k < metodos.length; k++) {
-                                (function(nombre) {
-                                    var actual = console[nombre];
-                                    if (!actual) return;
-                                    if (actual.__kfPrintWrapped) return;
-                                    var wrapper = function() {
-                                        try {
-                                            for (var i = 0; i < arguments.length; i++) {
-                                                var a = arguments[i];
-                                                if (typeof a === 'string'
-                                                        && a.toUpperCase().indexOf('PROCESANDO') !== -1) {
-                                                    window.__kfVentaPendienteTs = Date.now();
-                                                    var marcados = document.querySelectorAll('[' + MARK + ']');
-                                                    for (var j = 0; j < marcados.length; j++) {
-                                                        marcados[j].removeAttribute(MARK);
-                                                    }
-                                                    break;
-                                                }
-                                            }
-                                        } catch (e) {}
-                                        return actual.apply(this, arguments);
-                                    };
-                                    wrapper.__kfPrintWrapped = true;
-                                    console[nombre] = wrapper;
-                                })(metodos[k]);
-                            }
-
-                            if (!window.__kfPrintOverridden) {
-                                window.__kfPrintOverridden = true;
-                                window.print = function() {
-                                    console.log('KF_PRINT_INTERCEPTED');
-                                };
-                            }
-
-                            function enUrlCorrecta() {
-                                return location.hostname === HOST_OK
-                                    && location.hash.indexOf(HASH_OK) !== -1;
-                            }
-
-                            function hayVentaPendiente() {
-                                var ts = window.__kfVentaPendienteTs || 0;
-                                return ts > 0 && (Date.now() - ts) < VENTA_WINDOW_MS;
-                            }
-
-                            function intentarImprimir() {
-                                if (!enUrlCorrecta()) return;
-                                if (!hayVentaPendiente()) return;
-
-                                var botones = document.querySelectorAll('button.button-option');
-                                for (var i = 0; i < botones.length; i++) {
-                                    var btn = botones[i];
-                                    var texto = (btn.textContent || '').trim().toUpperCase();
-                                    if (texto !== 'IMPRIMIR') continue;
-                                    if (btn.getAttribute(MARK) === '1') return;
-
-                                    btn.setAttribute(MARK, '1');
-                                    window.__kfVentaPendienteTs = 0;
-                                    try {
-                                        console.log('KF_PRINT_AUTO_CLICK');
-                                        btn.click();
-                                        console.log('KF_PRINT_CLICK_OK');
-                                    } catch (e) {
-                                        console.log('KF_PRINT_ERROR:' + (e && e.message));
-                                    }
-                                    return;
-                                }
-                            }
-
-                            var obs = new MutationObserver(function() { intentarImprimir(); });
-                            window.__kfPrintObserver = obs;
-                            obs.observe(document.documentElement, { childList: true, subtree: true });
-
-                            var hh = function() { setTimeout(intentarImprimir, 120); };
-                            window.__kfPrintHashHandler = hh;
-                            window.addEventListener('hashchange', hh);
-
-                            setTimeout(intentarImprimir, 200);
-                            console.log('KF_PRINT_DETECTOR_ACTIVO');
-                        } catch (err) {
-                            try { console.log('KF_PRINT_SCRIPT_ERROR:' + (err && err.message)); } catch (e) {}
-                        }
-                    })();
-                    """;
-
-            try {
-                Map<String, Object> params = new LinkedHashMap<>();
-                params.put("expression", script);
-                params.put("awaitPromise", false);
-                Map<String, Object> resp = enviar("Runtime.evaluate", params, 3000);
-
-                Map<String, Object> result = (Map<String, Object>) resp.get("result");
-                if (result != null) {
-                    Object exc = result.get("exceptionDetails");
-                    if (exc != null)
-                        System.err.println("⚠️ Detector JS exception [" + shortId() + "]: " + exc);
+                    Map<String, Object> result = (Map<String, Object>) resp.get("result");
+                    if (result != null) {
+                        Object exc = result.get("exceptionDetails");
+                        if (exc != null)
+                            System.err.println("⚠️ Detector JS exception [" + shortId() + "]: " + exc);
+                    }
+                } catch (Exception e) {
+                    System.err.println("⚠️ No se pudo inyectar detector en " + shortId() + ": " + e.getMessage());
                 }
-            } catch (Exception e) {
-                System.err.println("⚠️ No se pudo inyectar detector en " + shortId() + ": " + e.getMessage());
-                wsAlive = false;
+            }
+        }
+
+        private boolean esErrorDeSesionPerdida(Object error) {
+            String low = String.valueOf(error).toLowerCase();
+            return low.contains("no session") || low.contains("session with given id")
+                    || low.contains("target closed") || low.contains("detached");
+        }
+
+        @SuppressWarnings("unchecked")
+        private void loopPolling() {
+            int fallos = 0;
+            while (wsAlive && !detenida && running.get() && !Thread.currentThread().isInterrupted()) {
+                try {
+                    Map<String, Object> p = new LinkedHashMap<>();
+                    p.put("expression", POLL_EXPR);
+                    p.put("returnByValue", true);
+                    Map<String, Object> resp = enviar("Runtime.evaluate", p, 4000);
+
+                    if (detenida || !running.get())
+                        return;
+
+                    if (resp.get("error") != null) {
+                        if (esErrorDeSesionPerdida(resp.get("error"))) {
+                            System.err.println("🔴 [" + shortId() + "] sesión de impresión perdida → recreando");
+                            wsAlive = false;
+                            return;
+                        }
+                        throw new RuntimeException("CDP error: " + resp.get("error"));
+                    }
+
+                    Map<String, Object> res = (Map<String, Object>) resp.get("result");
+                    Map<String, Object> inner = res != null ? (Map<String, Object>) res.get("result") : null;
+                    Object val = inner != null ? inner.get("value") : null;
+                    if (!(val instanceof String json))
+                        throw new RuntimeException("Respuesta de polling inválida");
+
+                    Map<String, Object> st = TunnelConfig.GSON.fromJson(json, Map.class);
+                    fallos = 0;
+
+                    if (!Boolean.TRUE.equals(st.get("ok"))) {
+                        System.out.println("♻️ [" + shortId() + "] Detector ausente → reinyectando");
+                        inyectarDetector();
+                    }
+
+                    Object n = st.get("n");
+                    if (n instanceof Number num && num.intValue() > 0) {
+                        System.out.println("🚀 [" + shortId() + "] window.print interceptado → imprimiendo...");
+                        new Thread(this::imprimirTicket80mm, "PrintJob-" + shortId()).start();
+                    }
+
+                    Thread.sleep(POLL_MS);
+                } catch (InterruptedException ie) {
+                    return;
+                } catch (Exception e) {
+                    if (detenida || !running.get())
+                        return;
+                    if (++fallos >= POLL_MAX_FALLOS) {
+                        System.err.println("⚠️ [" + shortId() + "] polling falló " + POLL_MAX_FALLOS
+                                + " veces (" + e.getMessage() + ") → cerrando sesión");
+                        wsAlive = false;
+                        return;
+                    }
+                    try {
+                        Thread.sleep(500);
+                    } catch (InterruptedException ie) {
+                        return;
+                    }
+                }
             }
         }
 
         @SuppressWarnings("unchecked")
         synchronized void imprimirTicket80mm() {
+            if (detenida || !running.get()) {
+                return;
+            }
             if (!wsAlive || ws == null) {
                 System.err.println("❌ [" + shortId() + "] WS no conectado, no puedo imprimir.");
                 return;
@@ -640,6 +756,8 @@ public class ChromePrintService {
                     System.err.println("⚠️ [" + shortId() + "] No se generó PDF.");
                     return;
                 }
+                if (detenida || !running.get())
+                    return;
 
                 byte[] pdfBytes = java.util.Base64.getDecoder().decode(base64Pdf);
                 File archivoTemporal = File.createTempFile("ticket_keyfacil_", ".pdf");
@@ -656,7 +774,7 @@ public class ChromePrintService {
     }
 
     // =====================================================
-    // WsListener: uno por sesión, sabe a qué PrintSession pertenece
+    // WsListener: uno por sesión
     // =====================================================
     private class WsListener implements WebSocket.Listener {
         private final PrintSession session;
@@ -689,6 +807,7 @@ public class ChromePrintService {
         @Override
         public CompletionStage<?> onClose(WebSocket w, int code, String reason) {
             session.wsAlive = false;
+            session.failAll(new RuntimeException("WS closed"));
             System.out.println("🔴 Print WS cerrado [" + session.shortId() + "]: " + code);
             return null;
         }
@@ -696,6 +815,7 @@ public class ChromePrintService {
         @Override
         public void onError(WebSocket w, Throwable error) {
             session.wsAlive = false;
+            session.failAll(error);
             System.err.println("🔴 Print WS error [" + session.shortId() + "]: " + error);
         }
     }
@@ -724,36 +844,17 @@ public class ChromePrintService {
         if (!(methodObj instanceof String method))
             return;
 
-        // Re-inyectar cuando la pestaña navega (SPA) o recarga
-        if ("Runtime.executionContextCreated".equals(method)) {
-            long now = System.currentTimeMillis();
-            if (session.wsAlive && now - session.lastInject > 1500) {
-                session.inyectarDetector();
-                session.lastInject = now;
-            }
-            return;
-        }
-
-        if ("Runtime.consoleAPICalled".equals(method)) {
+        if ("Target.detachedFromTarget".equals(method)) {
             Object p = parsed.get("params");
-            if (p instanceof Map<?, ?> params) {
-                Object args = params.get("args");
-                if (args instanceof List<?> list) {
-                    for (Object a : list) {
-                        if (a instanceof Map<?, ?> m) {
-                            Object v = m.get("value");
-                            if (v instanceof String s && s.startsWith("KF_PRINT_")) {
-                                System.out.println("🖨️ [" + session.shortId() + "] " + s);
-
-                                if ("KF_PRINT_INTERCEPTED".equals(s)) {
-                                    System.out.println("🚀 [" + session.shortId() + "] Imprimiendo por CDP...");
-                                    final PrintSession ps = session;
-                                    new Thread(ps::imprimirTicket80mm).start();
-                                }
-                            }
-                        }
-                    }
-                }
+            String sidEvt = (p instanceof Map<?, ?> pm && pm.get("sessionId") instanceof String s) ? s : null;
+            String mia = session.sessionId;
+            // Solo nos importa la desvinculación de NUESTRA sesión
+            if (sidEvt == null || mia == null || !sidEvt.equals(mia))
+                return;
+            if (!session.detenida) {
+                System.out.println("🔴 [" + session.shortId() + "] CDP desvinculado → forzando reconexión");
+                session.wsAlive = false;
+                session.failAll(new RuntimeException("Target detached"));
             }
         }
     }

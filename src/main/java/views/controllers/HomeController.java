@@ -2,10 +2,8 @@ package views.controllers;
 
 import java.io.File;
 import java.io.InputStream;
-import java.util.concurrent.CountDownLatch;
-import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
 import helpers.AlertaHelper;
 import helpers.Avatar;
@@ -92,11 +90,16 @@ public class HomeController {
         private volatile KeyFacilMonitorService keyFacilMonitor;
         private volatile ChromePrintService chromePrintService;
 
-        // ── Épocas para cancelar tareas de arranque/parada obsoletas ──
-        // Cada vez que el usuario cambia el estado (on/off) se incrementa el contador.
-        // Cualquier tarea pendiente de una época anterior se autodescarta al despertar.
-        private final AtomicLong modoEpoch = new AtomicLong(0);
-        private final AtomicLong printEpoch = new AtomicLong(0);
+        // ── Orquestación de servicios ──
+        // UN solo hilo ejecuta, EN ORDEN, cada cambio de estado (guardar en Configuración).
+        // Así el último cambio siempre gana y nunca hay arranques/paradas cruzados.
+        private final ExecutorService orquestador = Executors.newSingleThreadExecutor(r -> {
+                Thread t = new Thread(r, "svc-orquestador");
+                t.setDaemon(true);
+                return t;
+        });
+        private final Object svcLock = new Object();
+        private volatile boolean apagando = false;
 
         @FXML
         private StackPane contentArea;
@@ -133,198 +136,160 @@ public class HomeController {
                 hotkeyManager = new HotkeyManager(configManager, this::abrirCaja);
                 hotkeyManager.startListening();
 
-                // Arrancar servicios respetando dependencia del túnel
                 iniciarServiciosConTunel(
                                 ModoInteligentePrefs.isModoInteligenteActivo(),
                                 ModoInteligentePrefs.isImpresionInteligenteActiva());
         }
 
         // =====================================================
-        // ARRANQUE / PARADA DE SERVICIOS (con dependencia del túnel)
+        // ARRANQUE / PARADA DE SERVICIOS
         // =====================================================
 
         /**
-         * Los servicios que dependen del túnel (KeyFacilMonitor, ChromePrintService)
-         * esperan a que el túnel esté LISTO. La espera ocurre en hilos paralelos,
-         * así cuando el túnel termina, ambos arrancan a la vez (no en cadena)
-         * y sin bloquear el hilo de JavaFX.
-         *
-         * Además usamos un contador de "época" (modoEpoch / printEpoch) para
-         * cancelar tareas de arranque que quedaron pendientes cuando el usuario
-         * cambió de opinión (p.ej. activó impresión y la desactivó 1 s después,
-         * antes de que el túnel estuviera listo). Sin esto, el servicio "zombi"
-         * arrancaba con la preferencia ya desactivada.
+         * Encola el estado deseado. Se ejecuta en un único hilo, en orden.
+         * Orden de cada ejecución:
+         *   1) APAGAR lo que sobra (con el túnel todavía arriba, para que los servicios
+         *      puedan desinstalar sus scripts de las pestañas de Chrome).
+         *   2) Si no queda ningún servicio → apagar el túnel.
+         *   3) Si queda alguno → asegurar túnel y arrancar los que falten.
          */
-        private synchronized void iniciarServiciosConTunel(boolean modo, boolean print) {
-
-                final boolean necesitaTunnel = modo || print;
-                final CountDownLatch tunnelListo = new CountDownLatch(1);
-                final AtomicBoolean tunnelOk = new AtomicBoolean(false);
-
-                // ── 1) TÚNEL primero (su propio hilo) ────────────────────────
-                lanzarAsync("Tunnel", () -> {
+        private void iniciarServiciosConTunel(boolean modo, boolean print) {
+                if (apagando)
+                        return;
+                orquestador.submit(() -> {
                         try {
-                                if (necesitaTunnel) {
-                                        System.out.println("▶ TunnelService.iniciar()");
-                                        TunnelService.iniciar();
-                                        tunnelOk.set(true);
-                                        System.out.println("✅ Túnel LISTO");
-                                } else {
-                                        TunnelService.detener();
-                                        System.out.println("🔴 Túnel detenido");
-                                }
+                                aplicarEstadoServicios(modo, print);
                         } catch (Throwable t) {
-                                System.err.println("❌ Falló TunnelService: " + t);
+                                System.err.println("❌ Orquestador de servicios: " + t);
                                 t.printStackTrace();
-                        } finally {
-                                // Siempre libera a los que esperan, incluso si falló
-                                tunnelListo.countDown();
                         }
                 });
+        }
 
-                // ── 2) Modo Inteligente → espera al túnel ────────────────────
-                if (modo) {
-                        final long epoch = modoEpoch.incrementAndGet();
-                        lanzarAsync("KeyFacilMonitor", () -> {
-                                try {
-                                        if (!tunnelListo.await(45, TimeUnit.SECONDS)) {
-                                                System.err.println("⚠️ KeyFacilMonitor: timeout esperando túnel");
-                                                return;
-                                        }
-                                        if (!tunnelOk.get()) {
-                                                System.err.println("⚠️ KeyFacilMonitor: túnel no disponible, abortando");
-                                                return;
-                                        }
+        private void aplicarEstadoServicios(boolean modo, boolean print) {
+                if (apagando)
+                        return;
 
-                                        synchronized (HomeController.this) {
-                                                // Si otra operación cambió el estado mientras esperábamos → abortar
-                                                if (epoch != modoEpoch.get()) {
-                                                        System.out.println("⏭ KeyFacilMonitor cancelado (epoch obsoleto)");
-                                                        return;
-                                                }
-                                                // Doble red: releer la preferencia por si el usuario la desactivó
-                                                if (!ModoInteligentePrefs.isModoInteligenteActivo()) {
-                                                        System.out.println("⏭ KeyFacilMonitor cancelado (prefs desactivadas)");
-                                                        return;
-                                                }
-                                                // Ya hay una instancia viva (no reemplazar)
-                                                if (this.keyFacilMonitor != null) {
-                                                        return;
-                                                }
+                System.out.println("⚙️ Aplicando estado → Modo=" + modo + " | Impresión=" + print);
 
-                                                VentaListenerService vls = new VentaListenerService(this::abrirCaja);
-                                                KeyFacilMonitorService kfm = new KeyFacilMonitorService(vls);
-                                                kfm.start();
-                                                this.ventaListenerService = vls;
-                                                this.keyFacilMonitor = kfm;
-                                        }
-                                        System.out.println("🟢 KeyFacilMonitor ACTIVO");
-                                } catch (Throwable t) {
-                                        System.err.println("❌ Falló KeyFacilMonitor: " + t);
-                                        t.printStackTrace();
-                                        this.keyFacilMonitor = null;
-                                        this.ventaListenerService = null;
-                                }
-                        });
-                } else {
-                        final long epoch = modoEpoch.incrementAndGet();
-                        lanzarAsync("KeyFacilMonitor-stop", () -> {
-                                synchronized (HomeController.this) {
-                                        // Si una operación más nueva tomó el control, no tocamos nada
-                                        if (epoch != modoEpoch.get()) {
-                                                System.out.println("⏭ KeyFacilMonitor-stop descartado (superado)");
-                                                return;
-                                        }
-                                        try {
-                                                if (this.keyFacilMonitor != null) {
-                                                        this.keyFacilMonitor.stop();
-                                                }
-                                        } catch (Throwable t) {
-                                                System.err.println("❌ Falló al detener KeyFacilMonitor: " + t);
-                                        } finally {
-                                                this.keyFacilMonitor = null;
-                                                this.ventaListenerService = null;
-                                        }
-                                }
-                                System.out.println("🔴 Modo Inteligente DESACTIVADO");
-                        });
+                // 1) Apagar primero lo que corresponda
+                if (!modo)
+                        detenerMonitor();
+                if (!print)
+                        detenerImpresion();
+
+                // 2) Nada activo → apagar túnel
+                if (!modo && !print) {
+                        try {
+                                TunnelService.detener();
+                                System.out.println("🔴 Túnel detenido");
+                        } catch (Throwable t) {
+                                System.err.println("❌ Falló al detener túnel: " + t);
+                        }
+                        return;
                 }
 
-                // ── 3) Impresión Inteligente → espera al túnel ───────────────
-                if (print) {
-                        final long epoch = printEpoch.incrementAndGet();
-                        lanzarAsync("ChromePrintService", () -> {
+                // 3) Hay algo activo → túnel arriba
+                try {
+                        System.out.println("▶ TunnelService.iniciar()");
+                        TunnelService.iniciar();
+                        System.out.println("✅ Túnel LISTO");
+                } catch (Throwable t) {
+                        System.err.println("❌ Falló TunnelService: " + t);
+                        t.printStackTrace();
+                        return;
+                }
+
+                if (modo)
+                        iniciarMonitor();
+                if (print)
+                        iniciarImpresion();
+        }
+
+        private void iniciarMonitor() {
+                synchronized (svcLock) {
+                        if (apagando)
+                                return;
+                        KeyFacilMonitorService actual = this.keyFacilMonitor;
+                        if (actual != null && actual.isRunning())
+                                return; // ya está vivo
+                        if (actual != null) {
                                 try {
-                                        if (!tunnelListo.await(45, TimeUnit.SECONDS)) {
-                                                System.err.println("⚠️ ChromePrintService: timeout esperando túnel");
-                                                return;
-                                        }
-                                        if (!tunnelOk.get()) {
-                                                System.err.println("⚠️ ChromePrintService: túnel no disponible, abortando");
-                                                return;
-                                        }
-
-                                        synchronized (HomeController.this) {
-                                                if (epoch != printEpoch.get()) {
-                                                        System.out.println("⏭ ChromePrintService cancelado (epoch obsoleto)");
-                                                        return;
-                                                }
-                                                if (!ModoInteligentePrefs.isImpresionInteligenteActiva()) {
-                                                        System.out.println("⏭ ChromePrintService cancelado (prefs desactivadas)");
-                                                        return;
-                                                }
-                                                if (this.chromePrintService != null) {
-                                                        return;
-                                                }
-
-                                                ChromePrintService cps = new ChromePrintService(configManager);
-                                                cps.start();
-                                                this.chromePrintService = cps;
-                                        }
-                                        System.out.println("🟢 ChromePrintService ACTIVO");
-                                } catch (Throwable t) {
-                                        System.err.println("❌ Falló ChromePrintService: " + t);
-                                        t.printStackTrace();
-                                        this.chromePrintService = null;
+                                        actual.stop();
+                                } catch (Throwable ignored) {
                                 }
-                        });
-                } else {
-                        final long epoch = printEpoch.incrementAndGet();
-                        lanzarAsync("ChromePrintService-stop", () -> {
-                                synchronized (HomeController.this) {
-                                        if (epoch != printEpoch.get()) {
-                                                System.out.println("⏭ ChromePrintService-stop descartado (superado)");
-                                                return;
-                                        }
-                                        try {
-                                                if (this.chromePrintService != null) {
-                                                        this.chromePrintService.stop();
-                                                }
-                                        } catch (Throwable t) {
-                                                System.err.println("❌ Falló al detener ChromePrintService: " + t);
-                                        } finally {
-                                                this.chromePrintService = null;
-                                        }
-                                }
-                                System.out.println("🔴 Impresión Inteligente DESACTIVADA");
-                        });
+                        }
+                        try {
+                                VentaListenerService vls = new VentaListenerService(this::abrirCaja);
+                                KeyFacilMonitorService kfm = new KeyFacilMonitorService(vls);
+                                kfm.start();
+                                this.ventaListenerService = vls;
+                                this.keyFacilMonitor = kfm;
+                                System.out.println("🟢 KeyFacilMonitor ACTIVO");
+                        } catch (Throwable t) {
+                                System.err.println("❌ Falló KeyFacilMonitor: " + t);
+                                t.printStackTrace();
+                                this.keyFacilMonitor = null;
+                                this.ventaListenerService = null;
+                        }
                 }
         }
 
-        /** Lanza una tarea en un hilo daemon con nombre, atrapando TODO. */
-        private void lanzarAsync(String nombre, Runnable tarea) {
-                Thread t = new Thread(() -> {
+        private void detenerMonitor() {
+                synchronized (svcLock) {
+                        KeyFacilMonitorService kfm = this.keyFacilMonitor;
+                        this.keyFacilMonitor = null;
+                        this.ventaListenerService = null;
+                        if (kfm == null)
+                                return;
                         try {
-                                System.out.println("▶ [" + nombre + "] iniciando...");
-                                tarea.run();
-                                System.out.println("✅ [" + nombre + "] terminó");
-                        } catch (Throwable ex) {
-                                System.err.println("❌ [" + nombre + "] falló: " + ex);
-                                ex.printStackTrace();
+                                kfm.stop(); // bloquea hasta limpiar las pestañas
+                                System.out.println("🔴 Modo Inteligente DESACTIVADO");
+                        } catch (Throwable t) {
+                                System.err.println("❌ Falló al detener KeyFacilMonitor: " + t);
                         }
-                }, "svc-" + nombre);
-                t.setDaemon(true);
-                t.start();
+                }
+        }
+
+        private void iniciarImpresion() {
+                synchronized (svcLock) {
+                        if (apagando)
+                                return;
+                        ChromePrintService actual = this.chromePrintService;
+                        if (actual != null && actual.isRunning())
+                                return;
+                        if (actual != null) {
+                                try {
+                                        actual.stop();
+                                } catch (Throwable ignored) {
+                                }
+                        }
+                        try {
+                                ChromePrintService cps = new ChromePrintService(configManager);
+                                cps.start();
+                                this.chromePrintService = cps;
+                                System.out.println("🟢 ChromePrintService ACTIVO");
+                        } catch (Throwable t) {
+                                System.err.println("❌ Falló ChromePrintService: " + t);
+                                t.printStackTrace();
+                                this.chromePrintService = null;
+                        }
+                }
+        }
+
+        private void detenerImpresion() {
+                synchronized (svcLock) {
+                        ChromePrintService cps = this.chromePrintService;
+                        this.chromePrintService = null;
+                        if (cps == null)
+                                return;
+                        try {
+                                cps.stop(); // bloquea hasta limpiar las pestañas
+                                System.out.println("🔴 Impresión Inteligente DESACTIVADA");
+                        } catch (Throwable t) {
+                                System.err.println("❌ Falló al detener ChromePrintService: " + t);
+                        }
+                }
         }
 
         // =====================================================
@@ -779,23 +744,18 @@ public class HomeController {
         }
 
         public void shutdownServices() {
-                // Invalida cualquier tarea de arranque/parada en vuelo: si despierta
-                // después, verá la época desactualizada y se autodescartará.
-                modoEpoch.incrementAndGet();
-                printEpoch.incrementAndGet();
+                // Bloquea cualquier arranque pendiente del orquestador
+                apagando = true;
+                orquestador.shutdown();
 
                 try {
-                        KeyFacilMonitorService kfm = this.keyFacilMonitor;
-                        if (kfm != null)
-                                kfm.stop();
-
-                        ChromePrintService cps = this.chromePrintService;
-                        if (cps != null)
-                                cps.stop();
+                        detenerMonitor();
+                        detenerImpresion();
 
                         if (hotkeyManager != null)
                                 hotkeyManager.stopListening();
 
+                        // El túnel se apaga AL FINAL, cuando los servicios ya limpiaron las pestañas
                         TunnelService.detener();
                 } catch (Exception e) {
                         System.err.println("Error cerrando servicios: " + e.getMessage());
@@ -814,10 +774,11 @@ public class HomeController {
                                         AlertaHelper.AlertType.WARNING);
                         return;
                 }
-                if (keyFacilMonitor == null) {
+                KeyFacilMonitorService kfm = keyFacilMonitor;
+                if (kfm == null) {
                         AlertaHelper.mostrar("Error", "El monitor aún no está listo.", AlertaHelper.AlertType.WARNING);
                         return;
                 }
-                keyFacilMonitor.abrirNavegadorKeyFacil();
+                kfm.abrirNavegadorKeyFacil();
         }
 }

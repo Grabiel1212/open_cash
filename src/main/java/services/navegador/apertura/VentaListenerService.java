@@ -6,7 +6,9 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.locks.ReentrantLock;
 
 import helpers.MensajeHelper;
 
@@ -17,40 +19,38 @@ import helpers.MensajeHelper;
  * - Abre caja si la venta tiene AL MENOS UN pago en EFECTIVO.
  * - Si la venta es solo CULQUI / YAPE / PLIN / OPENPAY → NO abre.
  * - Cada venta se procesa UNA sola vez (dedup por claveUnica).
- * - Thread-safe: bloquea procesamiento concurrente.
+ * - Las claves FB: solo cuentan como duplicado durante FB_TTL_MS.
  *
- * FIX 2026-A: la apertura de caja ya NO usa Platform.runLater().
- * Cuando la app se oculta en bandeja (Stage.hide()), el hilo de JavaFX
- * puede dejar de procesar runLater(), por lo que la caja nunca se abría.
- * PrinterManager.abrirCaja() NO toca JavaFX → usamos un executor propio.
- *
- * FIX 2026-B: el ERP a veces envía SIEMPRE la misma fecha
- * (2026-09-17T05:00:00Z),
- * lo que hacía que la clave fallback FB:... colisionara entre ventas distintas
- * con igual total. Ahora reforzamos la clave FB con un hash de los pagos y
- * productos, y logueamos cuando se descarta un duplicado.
+ * v5: la apertura de caja ya NO usa un único hilo. Si una apertura se cuelga
+ * (impresora/driver ocupado), las siguientes ventas siguen abriendo la caja:
+ * se serializan con un lock con timeout y, pasado el timeout, se abre igualmente.
  */
 public class VentaListenerService {
 
     private static final int MAX_HISTORIAL = 500;
 
-    /**
-     * Executor dedicado: NO depende del hilo de JavaFX.
-     * Funciona con la app visible o minimizada en la bandeja.
-     */
-    private static final ExecutorService CAJA_EXECUTOR = Executors.newSingleThreadExecutor(r -> {
+    /** Ventana en la que una clave fallback repetida se considera la MISMA venta. */
+    private static final long FB_TTL_MS = 6_000;
+
+    /** Espera máxima por el turno de apertura antes de abrir igualmente. */
+    private static final long CAJA_LOCK_MS = 4_000;
+
+    private static final ExecutorService CAJA_EXECUTOR = Executors.newCachedThreadPool(r -> {
         Thread t = new Thread(r, "AbrirCaja");
         t.setDaemon(true);
         return t;
     });
 
+    private final ReentrantLock cajaLock = new ReentrantLock();
+
     private final Runnable abrirCajaCallback;
     private final AtomicInteger contadorVentas = new AtomicInteger(0);
 
-    private final Map<String, Boolean> ventasProcesadas = Collections.synchronizedMap(
-            new LinkedHashMap<String, Boolean>(16, 0.75f, true) {
+    /** clave → momento en que se procesó. */
+    private final Map<String, Long> ventasProcesadas = Collections.synchronizedMap(
+            new LinkedHashMap<String, Long>(16, 0.75f, true) {
                 @Override
-                protected boolean removeEldestEntry(Map.Entry<String, Boolean> eldest) {
+                protected boolean removeEldestEntry(Map.Entry<String, Long> eldest) {
                     return size() > MAX_HISTORIAL;
                 }
             });
@@ -62,8 +62,6 @@ public class VentaListenerService {
     }
 
     /**
-     * Procesa el resumen de venta ya extraído por el JS del navegador.
-     *
      * @return true si se abrió la caja (había al menos un pago efectivo).
      */
     public boolean procesarVenta(Map<?, ?> resumen) {
@@ -71,25 +69,30 @@ public class VentaListenerService {
         if (resumen == null || resumen.isEmpty())
             return false;
 
-        // 1) Clave única
         String clave = extraerClaveUnica(resumen);
         if (clave == null) {
             MensajeHelper.advertencia("Resumen sin claveUnica. Claves: " + resumen.keySet());
             return false;
         }
 
-        // 2) Deduplicar (con log para que un descarte NUNCA sea silencioso)
         synchronized (lock) {
-            if (ventasProcesadas.containsKey(clave)) {
-                System.out.println("⏭️ Venta descartada por dedup: " + clave);
-                return false;
+            long ahora = System.currentTimeMillis();
+            Long previa = ventasProcesadas.get(clave);
+            if (previa != null) {
+                boolean esFallback = clave.startsWith("FB:");
+                boolean sigueSiendoLaMisma = !esFallback || (ahora - previa) < FB_TTL_MS;
+                if (sigueSiendoLaMisma) {
+                    System.out.println("⏭️ Venta descartada por dedup: " + clave);
+                    return false;
+                }
+                System.out.println("🔁 Clave fallback repetida hace " + ((ahora - previa) / 1000)
+                        + " s → se trata como venta NUEVA: " + clave);
             }
-            ventasProcesadas.put(clave, Boolean.TRUE);
+            ventasProcesadas.put(clave, ahora);
         }
 
         int numero = contadorVentas.incrementAndGet();
 
-        // 3) Leer campos
         String serie = str(resumen.get("serie"));
         String idNumero = str(resumen.get("numero"));
         String total = str(resumen.get("total"));
@@ -98,11 +101,9 @@ public class VentaListenerService {
         String pago = str(resumen.get("pago"));
         boolean esEfectivo = toBool(resumen.get("esEfectivo"));
 
-        // 4) Imprimir bloque
         imprimirBloque(numero, clave, serie, idNumero, total,
                 cliente, responsable, pago, esEfectivo, resumen);
 
-        // 5) Abrir caja solo si hay al menos un pago en efectivo
         if (esEfectivo) {
             dispararAperturaCaja(numero, clave);
             return true;
@@ -125,14 +126,12 @@ public class VentaListenerService {
     // =====================================================
     private String extraerClaveUnica(Map<?, ?> r) {
 
-        // El processor ya generó una clave fuerte (incluye hash del JSON si es FB:).
         Object clave = r.get("claveUnica");
         if (clave != null && !clave.toString().isBlank()
                 && !"null".equals(clave.toString())) {
             return clave.toString();
         }
 
-        // Compatibilidad por si algún JSON viejo llega sin claveUnica
         Object uuid = r.get("uuid");
         if (uuid != null && !uuid.toString().isBlank()
                 && !"null".equals(uuid.toString())) {
@@ -145,33 +144,6 @@ public class VentaListenerService {
         }
 
         return null;
-    }
-
-    /**
-     * Hash estable del contenido de pagos y montos.
-     * Evita que dos ventas con el mismo total pero distinto detalle colisionen.
-     */
-    private String hashContenido(Map<?, ?> r) {
-        StringBuilder sb = new StringBuilder();
-
-        Object det = r.get("detallePagos");
-        if (det instanceof List<?> l) {
-            for (Object o : l) {
-                sb.append(o).append(';');
-            }
-        }
-
-        Object mon = r.get("montosPago");
-        if (mon instanceof List<?> l) {
-            for (Object o : l) {
-                sb.append(o).append(';');
-            }
-        }
-
-        if (sb.length() == 0)
-            return "0";
-
-        return Integer.toHexString(sb.toString().hashCode());
     }
 
     // =====================================================
@@ -225,7 +197,7 @@ public class VentaListenerService {
     }
 
     // =====================================================
-    // ABRIR CAJA (sin Platform.runLater)
+    // ABRIR CAJA (nunca bloquea a las demás ventas)
     // =====================================================
     private void dispararAperturaCaja(int numero, String clave) {
         System.out.println("💵 Venta #" + numero + " EFECTIVO → abriendo caja [" + clave + "]");
@@ -236,12 +208,22 @@ public class VentaListenerService {
         }
 
         CAJA_EXECUTOR.submit(() -> {
+            boolean tengoLock = false;
             try {
+                tengoLock = cajaLock.tryLock(CAJA_LOCK_MS, TimeUnit.MILLISECONDS);
+                if (!tengoLock)
+                    System.out.println("⚠️ Caja ocupada >" + (CAJA_LOCK_MS / 1000)
+                            + " s (venta #" + numero + ") → se abre igualmente");
                 abrirCajaCallback.run();
                 System.out.println("✅ Caja abierta correctamente (venta #" + numero + ")");
-            } catch (Exception e) {
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+            } catch (Throwable e) {
                 System.err.println("❌ Error abriendo caja venta #" + numero + ": " + e.getMessage());
                 e.printStackTrace();
+            } finally {
+                if (tengoLock)
+                    cajaLock.unlock();
             }
         });
     }

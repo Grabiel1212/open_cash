@@ -7,7 +7,6 @@ import javafx.scene.image.ImageView;
 import javafx.scene.layout.AnchorPane;
 import javafx.scene.layout.HBox;
 import javafx.stage.Stage;
-import services.tunnel.TunnelService;
 import views.controllers.config.ModoInteligentePrefs;
 import views.icons.Icons;
 
@@ -58,8 +57,7 @@ public class ConfiguracionController {
         Icons.setImageIcons(imgImpresionInteligente, "icons/", "boleto.png", 22);
         Icons.setImageIcons(imgModuloPapelBond, "icons/", "boleto.png", 24);
 
-        // 🔓 Leer estado real desde prefs SIN exclusión mutua
-        // Ambos modos pueden estar activos a la vez.
+        // Leer estado real desde prefs SIN exclusión mutua
         boolean modoActivo  = ModoInteligentePrefs.isModoInteligenteActivo();
         boolean printActivo = ModoInteligentePrefs.isImpresionInteligenteActiva();
         boolean papelActivo = ModoInteligentePrefs.isModuloPapelBondActivo();
@@ -127,24 +125,17 @@ public class ConfiguracionController {
         ModoInteligentePrefs.setImpresionInteligenteActiva(print);
         ModoInteligentePrefs.setModuloPapelBondActivo(papel);
 
-        // 2) Sincronizar CDP Tunnel (basta con que UNO esté activo)
-        boolean tunnelDebeEstarActivo = modo || print;
-        if (tunnelDebeEstarActivo) {
-            System.out.println("CDP Tunnel: ENCENDIENDO...");
-            TunnelService.iniciar();
-        } else {
-            System.out.println("CDP Tunnel: APAGANDO...");
-            TunnelService.detener();
-        }
+        // 2) El túnel y los servicios los gestiona SOLO HomeController (onGuardado).
+        //    Antes se llamaba aquí a TunnelService.iniciar()/detener() y HomeController
+        //    lo volvía a hacer en paralelo: el túnel podía caerse mientras los servicios
+        //    aún tenían que limpiar el navegador.
 
-        // 3) Log de estado
         System.out.println("Guardado:");
         System.out.println("Modo Inteligente = " + modo);
         System.out.println("Impresión Inteligente = " + print);
         System.out.println("Módulo Papel Bond = " + papel);
-        System.out.println("CDP Tunnel = " + tunnelDebeEstarActivo);
 
-        // 4) Callbacks
+        // 3) Callbacks
         if (onGuardado != null) {
             onGuardado.run();
         }

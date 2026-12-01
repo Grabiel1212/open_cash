@@ -9,14 +9,29 @@ import java.util.concurrent.ConcurrentHashMap;
 import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
 
+/**
+ * Convierte los logs de la página en "ventas" para VentaListenerService.
+ *
+ * Cambios v3 (bug "2 compras rápidas, solo la primera"):
+ *  - El canal POLL ya NO tiene dedupe por tiempo. Cada evento del poll es único
+ *    (tiene número de secuencia en la página), así que no hay nada que "adivinar".
+ *    Antes, cualquier venta con el mismo JSON que otra de hace < 4 s se descartaba.
+ *  - El dedupe por tiempo (1.5 s) queda SOLO para el canal push, que puede duplicar
+ *    lo que ya entró por poll.
+ *  - La clave única UUID:/ID: ahora incluye una huella del contenido del pago
+ *    (total + número + pagos). Si el ERP reutiliza el uuid entre ventas seguidas, ya
+ *    no se confunden; y la misma venta logueada dos veces sigue siendo duplicado.
+ */
 class KeyFacilConsoleProcessor {
 
     private static final Gson GSON = new GsonBuilder().create();
-    private static final long DEDUPE_MS = 4_000;
+
+    /** Solo para el canal push (el poll no lo necesita). */
+    private static final long DEDUPE_PUSH_MS = 1_500;
 
     private final KeyFacilSession session;
     private final VentaListenerService ventaListener;
-    private final Map<Integer, Long> recientes = new ConcurrentHashMap<>();
+    private final Map<Integer, Long> recientesPush = new ConcurrentHashMap<>();
 
     KeyFacilConsoleProcessor(KeyFacilSession session, VentaListenerService ventaListener) {
         this.session = session;
@@ -28,7 +43,6 @@ class KeyFacilConsoleProcessor {
     // =====================================================
     @SuppressWarnings("unchecked")
     void handleConsoleEvent(Map<String, Object> params) {
-        System.out.println("🎯 [" + session.shortId() + "] consoleAPICalled recibido");
         Object argsObj = params.get("args");
         if (!(argsObj instanceof List<?> argsList))
             return;
@@ -68,8 +82,10 @@ class KeyFacilConsoleProcessor {
         if (!menciona)
             return;
 
+        System.out.println("🎯 [" + session.shortId() + "] push: PROCESANDO recibido");
+
         if (jsonStr != null) {
-            procesarJsonStr(jsonStr);
+            procesarJsonStr(jsonStr, true);
             return;
         }
 
@@ -77,7 +93,7 @@ class KeyFacilConsoleProcessor {
             final String oid = objectId;
             session.fetchObjectAsJson(oid, jsonFromObject -> {
                 if (jsonFromObject != null && jsonFromObject.startsWith("{")) {
-                    procesarJsonStr(jsonFromObject);
+                    procesarJsonStr(jsonFromObject, true);
                 } else {
                     System.out.println("⚠️ [" + session.shortId() + "] no se pudo stringificar la venta");
                 }
@@ -85,11 +101,11 @@ class KeyFacilConsoleProcessor {
             return;
         }
 
-        System.out.println("⚠️ [" + session.shortId() + "] PROCESANDO sin payload");
+        System.out.println("⚠️ [" + session.shortId() + "] PROCESANDO sin payload (push)");
     }
 
     // =====================================================
-    // Entrada por polling (canal pull) — la que sí funciona
+    // Entrada por polling (canal pull) — la fiable. Cada entrada es ÚNICA.
     // =====================================================
     void procesarDesdePolling(java.util.List<String> args) {
         if (args == null || args.isEmpty())
@@ -117,11 +133,13 @@ class KeyFacilConsoleProcessor {
             }
         }
 
-        if (!menciona)
+        if (!menciona) {
+            System.out.println("↪️ [" + session.shortId() + "] evento sin 'PROCESANDO' → ignorado");
             return;
+        }
 
         if (jsonStr != null) {
-            procesarJsonStr(jsonStr);
+            procesarJsonStr(jsonStr, false);
         } else {
             System.out.println("⚠️ [" + session.shortId() + "] PROCESANDO sin payload (polling)");
         }
@@ -130,20 +148,22 @@ class KeyFacilConsoleProcessor {
     // =====================================================
     // Procesar JSON
     // =====================================================
-    @SuppressWarnings("unchecked")
-    private void procesarJsonStr(String jsonStr) {
-        if (yaProcesado(jsonStr)) {
-            System.out.println("⏭️ [" + session.shortId() + "] duplicado ignorado");
+    private void procesarJsonStr(String jsonStr, boolean dedupePorTiempo) {
+        if (dedupePorTiempo && yaProcesadoPush(jsonStr)) {
+            System.out.println("⏭️ [" + session.shortId() + "] duplicado push ignorado");
             return;
         }
 
         final String jsonFinal = jsonStr;
         KeyFacilSession.VENTA_EXECUTOR.submit(() -> {
             try {
+                @SuppressWarnings("unchecked")
                 Map<String, Object> ventaJson = GSON.fromJson(jsonFinal, Map.class);
                 Map<String, Object> item = construirVenta(ventaJson);
                 if (item != null) {
                     ventaListener.procesarVenta(item);
+                } else {
+                    System.out.println("⚠️ [" + session.shortId() + "] venta sin serie/uuid/id → no se pudo identificar");
                 }
             } catch (Exception e) {
                 System.err.println("⚠️ [" + session.shortId() + "] parse venta: " + e.getMessage());
@@ -151,12 +171,12 @@ class KeyFacilConsoleProcessor {
         });
     }
 
-    private boolean yaProcesado(String json) {
+    private boolean yaProcesadoPush(String json) {
         long now = System.currentTimeMillis();
-        recientes.entrySet().removeIf(e -> now - e.getValue() > DEDUPE_MS);
+        recientesPush.entrySet().removeIf(e -> now - e.getValue() > DEDUPE_PUSH_MS);
         int hash = json.hashCode();
-        Long prev = recientes.putIfAbsent(hash, now);
-        return prev != null && (now - prev) < DEDUPE_MS;
+        Long prev = recientesPush.putIfAbsent(hash, now);
+        return prev != null && (now - prev) < DEDUPE_PUSH_MS;
     }
 
     // =====================================================
@@ -184,6 +204,7 @@ class KeyFacilConsoleProcessor {
             return null;
 
         String claveUnica;
+        boolean claveFallback = false;
         Object uuid = v.get("uuid");
         Object id = v.get("Id");
 
@@ -211,6 +232,7 @@ class KeyFacilConsoleProcessor {
             claveUnica = "FB:" + fechaUtc + "|" + idSerie + "|" + serieDesc
                     + "|" + total + "|" + clienteDoc + "|" + numProd
                     + "|F:" + huella;
+            claveFallback = true;
         }
 
         Map<String, Object> item = new LinkedHashMap<>();
@@ -288,6 +310,15 @@ class KeyFacilConsoleProcessor {
         item.put("montosPago", montosPago);
         item.put("esEfectivo", esEfectivo);
         item.put("pago", !detallePagos.isEmpty() ? String.join(" + ", detallePagos) : "DESCONOCIDO");
+
+        // Si la clave viene de uuid/Id, le añadimos la huella del contenido del pago:
+        // si el ERP reutiliza el uuid entre dos ventas seguidas, NO se confunden.
+        // (Las claves FB: ya llevan huella propia y expiran por tiempo en el listener.)
+        if (!claveFallback) {
+            String contenido = v.get("total") + "|" + v.get("id_numero") + "|"
+                    + detallePagos + "|" + montosPago;
+            item.put("claveUnica", claveUnica + "|P:" + Integer.toHexString(contenido.hashCode()));
+        }
 
         return item;
     }
