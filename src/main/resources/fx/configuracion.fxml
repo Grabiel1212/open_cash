@@ -69,30 +69,53 @@
                                   prefWidth="76" prefHeight="36"/>
                 </HBox>
 
-                <!-- SWITCH 2: IMPRESIÓN INTELIGENTE -->
-               <!-- SWITCH 2: IMPRESIÓN INTELIGENTE (BETA / EXPERIMENTAL) -->
-<HBox spacing="16" alignment="CENTER_LEFT" styleClass="module-card">
-    <StackPane styleClass="module-icon, module-icon-slate">
-        <ImageView fx:id="imgImpresionInteligente" fitWidth="24" fitHeight="24"
-                   preserveRatio="true"/>
-    </StackPane>
-    <VBox spacing="4" HBox.hgrow="ALWAYS">
-        <HBox spacing="8" alignment="CENTER_LEFT">
-            <Label text="Impresión de Comprobante Inteligente"
-                   styleClass="module-titulo"/>
-            <Label text="BETA" styleClass="badge-beta"/>
-        </HBox>
-        <Label text="Muestra el imprimir del comprobante automáticamente "
-               wrapText="true"
-               styleClass="module-descripcion"/>
-    </VBox>
-    <ToggleButton fx:id="switchImpresionInteligente"
-                  text="OFF"
-                  onAction="#toggleImpresionInteligente"
-                  styleClass="switch-toggle"
-                  prefWidth="76" prefHeight="36"/>
-</HBox>
-                
+                <!-- SWITCH 2: IMPRESIÓN INTELIGENTE (BETA / EXPERIMENTAL) -->
+                <HBox spacing="16" alignment="CENTER_LEFT" styleClass="module-card">
+                    <StackPane styleClass="module-icon, module-icon-slate">
+                        <ImageView fx:id="imgImpresionInteligente" fitWidth="24" fitHeight="24"
+                                   preserveRatio="true"/>
+                    </StackPane>
+                    <VBox spacing="4" HBox.hgrow="ALWAYS">
+                        <HBox spacing="8" alignment="CENTER_LEFT">
+                            <Label text="Impresión de Comprobante Inteligente"
+                                   styleClass="module-titulo"/>
+                            <Label text="BETA" styleClass="badge-beta"/>
+                        </HBox>
+                        <Label text="Muestra el imprimir del comprobante automáticamente "
+                               wrapText="true"
+                               styleClass="module-descripcion"/>
+                    </VBox>
+                    <ToggleButton fx:id="switchImpresionInteligente"
+                                  text="OFF"
+                                  onAction="#toggleImpresionInteligente"
+                                  styleClass="switch-toggle"
+                                  prefWidth="76" prefHeight="36"/>
+                </HBox>
+
+                <!-- =============================== -->
+                <!-- VENTANA FLOTANTE                -->
+                <!-- =============================== -->
+                <Label text="VENTANA FLOTANTE" styleClass="seccion-label, seccion-label-espaciada"/>
+
+                <!-- SWITCH 4: VENTANA FLOTANTE -->
+                <HBox spacing="16" alignment="CENTER_LEFT" styleClass="module-card">
+                    <StackPane styleClass="module-icon, module-icon-slate">
+                        <ImageView fx:id="imgVentanaFlotante" fitWidth="24" fitHeight="24"
+                                   preserveRatio="true"/>
+                    </StackPane>
+                    <VBox spacing="4" HBox.hgrow="ALWAYS">
+                        <Label text="Ventana flotante"
+                               styleClass="module-titulo"/>
+                        <Label text="Botón flotante con acceso rápido a los Modos Inteligentes"
+                               wrapText="true"
+                               styleClass="module-descripcion"/>
+                    </VBox>
+                    <ToggleButton fx:id="switchVentanaFlotante"
+                                  text="OFF"
+                                  onAction="#toggleVentanaFlotante"
+                                  styleClass="switch-toggle"
+                                  prefWidth="76" prefHeight="36"/>
+                </HBox>
 
                 <!-- =============================== -->
                 <!-- MÓDULOS                         -->

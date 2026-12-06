@@ -6,6 +6,7 @@ import java.sql.ResultSet;
 import java.util.ArrayList;
 import java.util.List;
 
+import model.CajaCash;
 import model.Empleado;
 import model.Sucursal;
 import repository.EmpleadoRepository;
@@ -13,6 +14,18 @@ import schemas.ConsultasPosgre;
 import util.ConeccionPosgre;
 
 public class EmpleadoService implements EmpleadoRepository {
+    public static final String OBTENER_EMPLEADO = """
+            SELECT
+                e.id_empleado,
+                e.nombre,
+                e.apellido,
+                e.foto,
+                cc.id_caja_cash,
+                cc.pin
+            FROM empleado e
+            LEFT JOIN caja_cash cc ON cc.id_empleado = e.id_empleado
+            WHERE e.id_empleado = ?
+            """;
 
     // =====================================================
     // LOGIN EMPLEADO
@@ -43,23 +56,38 @@ public class EmpleadoService implements EmpleadoRepository {
     // VER EMPLEADO
     // =====================================================
     @Override
-    public Empleado verEmpleado(Long idEmpleado) {
+    public CajaCash verEmpleado(Long idEmpleado) {
+
         try (Connection cn = ConeccionPosgre.conectar();
-                PreparedStatement ps = cn.prepareStatement(ConsultasPosgre.OBTENER_EMPLEADO)) {
+                PreparedStatement ps = cn.prepareStatement(OBTENER_EMPLEADO)) { // 👈 constante local
+
             ps.setLong(1, idEmpleado);
+
             try (ResultSet rs = ps.executeQuery()) {
+
                 if (rs.next()) {
-                    Empleado empleado = new Empleado();
-                    empleado.setIdEmpleado(rs.getLong("id_empleado"));
-                    empleado.setNombre(rs.getString("nombre"));
-                    empleado.setApellido(rs.getString("apellido"));
-                    empleado.setFoto(rs.getString("foto"));
-                    return empleado;
+
+                    CajaCash caja = new CajaCash();
+
+                    // Datos del empleado (heredados)
+                    caja.setIdEmpleado(rs.getLong("id_empleado"));
+                    caja.setNombre(rs.getString("nombre"));
+                    caja.setApellido(rs.getString("apellido"));
+                    caja.setFoto(rs.getString("foto"));
+
+                    // Datos de CajaCash (LEFT JOIN → puede ser null)
+                    Long idCaja = rs.getObject("id_caja_cash", Long.class);
+                    caja.setId_caja_cash(idCaja != null ? idCaja.intValue() : null);
+                    caja.setPin(rs.getString("pin"));
+
+                    return caja;
                 }
             }
+
         } catch (Exception e) {
             e.printStackTrace();
         }
+
         return null;
     }
 

@@ -26,6 +26,8 @@ import services.text_vos.TextPeechService;
 import views.controllers.config.CierrePendientePrefs;
 import views.controllers.config.ModoInteligentePrefs;
 import views.controllers.config.SucursalPrefs;
+import services.tunnel.TunnelConfig;
+import services.tunnel.TunnelService;
 
 public class MainApp extends Application {
 
@@ -78,6 +80,8 @@ public class MainApp extends Application {
         Platform.setImplicitExit(false);
 
         programarAperturaAutomatica();
+        // Iniciar túnel CDP automáticamente
+        iniciarTunnelAutomaticamente();
     }
 
     // ❌ SE ELIMINÓ EL MÉTODO configurarTunnelSegunModos() COMPLETO
@@ -100,6 +104,37 @@ public class MainApp extends Application {
         }
         alertarCierreBloqueado(idSucursal);
         return false;
+    }
+
+    private void iniciarTunnelAutomaticamente() {
+
+        Thread hilo = new Thread(() -> {
+
+            System.out.println("================================");
+            System.out.println(" INICIANDO OPEN CASH - CDP TUNNEL");
+            System.out.println("================================");
+
+            TunnelService.iniciar();
+
+            if (TunnelService.estaActivo()) {
+
+                System.out.println("✅ Túnel CDP iniciado correctamente");
+
+                System.out.println(
+                        "Puerto: " + TunnelService.obtenerPuerto());
+
+                System.out.println(
+                        "Dirección: " + TunnelConfig.CDP_BASE);
+
+            } else {
+
+                System.err.println("⚠️ No se pudo iniciar el túnel CDP");
+            }
+
+        }, "iniciar-cdp-tunnel");
+
+        hilo.setDaemon(true);
+        hilo.start();
     }
 
     private void alertarCierreBloqueado(Long idSucursal) {

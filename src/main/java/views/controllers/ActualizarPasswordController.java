@@ -173,6 +173,11 @@ public class ActualizarPasswordController {
 
                 Platform.runLater(() -> {
                     if (actualizado) {
+                        // 👇 NUEVO: cerrar la sesión activa para que el nuevo PIN tome efecto
+                        if (HomeController.instanciaActual != null) {
+                            HomeController.instanciaActual.cancelarSesionCaja();
+                        }
+
                         mostrarAnimacionExito();
                         PauseTransition pause = new PauseTransition(Duration.seconds(1));
                         pause.setOnFinished(e -> cerrar());

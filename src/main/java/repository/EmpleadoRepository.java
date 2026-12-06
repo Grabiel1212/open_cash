@@ -3,6 +3,7 @@ package repository;
 
 import java.util.List;
 
+import model.CajaCash;
 import model.Empleado;
 import model.Sucursal;
 
@@ -18,7 +19,7 @@ public interface EmpleadoRepository {
     // EMPLEADO
     // =====================================================
 
-    Empleado verEmpleado(Long idEmpleado);
+    CajaCash verEmpleado(Long idEmpleado);
 
     // =====================================================
     // SUCURSAL DEL EMPLEADO

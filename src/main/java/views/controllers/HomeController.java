@@ -26,19 +26,24 @@ import javafx.scene.layout.VBox;
 import javafx.scene.shape.Circle;
 import javafx.scene.text.Text;
 import javafx.stage.Modality;
+import javafx.stage.Screen;
 import javafx.stage.Stage;
 import javafx.stage.StageStyle;
 import javafx.util.Duration;
 import model.Empleado;
 import model.Sucursal;
+
 import services.cash.ConfigManagerDB;
 import services.cash.HotkeyManager;
 import services.navegador.apertura.KeyFacilMonitorService;
 import services.navegador.apertura.VentaListenerService;
 import services.navegador.impresion.ChromePrintService;
+import services.navegador.login.KeyFacilLoginService;
+
 import services.tunnel.TunnelService;
 import views.controllers.config.ModoInteligentePrefs;
 import views.controllers.config.SucursalPrefs;
+
 import views.controllers.home.PrinterManager;
 import views.controllers.home.TrayManager;
 import views.icons.Icons;
@@ -85,14 +90,31 @@ public class HomeController {
         private PrinterManager printerManager;
         private TrayManager trayManager;
 
+        // Ventana flotante (acceso rápido)
+        private FloatingWidget floatingWidget;
+
         // volatile: los leen/escriben los hilos de servicio
         private volatile VentaListenerService ventaListenerService;
         private volatile KeyFacilMonitorService keyFacilMonitor;
         private volatile ChromePrintService chromePrintService;
 
+        public static HomeController instanciaActual;
+        private volatile String pinEmpleado = null;
+
+        public void setPinEmpleado(String pin) {
+                this.pinEmpleado = pin;
+        }
+
+        // =====================================================
+        // ORIGEN DEL LOGIN
+        // =====================================================
+        private volatile boolean loginPorKeyFacil = false;
+
+        public void setLoginPorKeyFacil(boolean auto) {
+                this.loginPorKeyFacil = auto;
+        }
+
         // ── Orquestación de servicios ──
-        // UN solo hilo ejecuta, EN ORDEN, cada cambio de estado (guardar en Configuración).
-        // Así el último cambio siempre gana y nunca hay arranques/paradas cruzados.
         private final ExecutorService orquestador = Executors.newSingleThreadExecutor(r -> {
                 Thread t = new Thread(r, "svc-orquestador");
                 t.setDaemon(true);
@@ -112,6 +134,8 @@ public class HomeController {
         // =====================================================
         @FXML
         public void initialize() {
+
+                instanciaActual = this;
                 System.out.println("🚀 INICIANDO HOME CONTROLLER...");
                 Platform.setImplicitExit(false);
 
@@ -124,6 +148,7 @@ public class HomeController {
 
                 actualizarBotonNavegador();
                 actualizarBotonesModulos();
+                aplicarVentanaFlotante();
 
                 System.out.println("✅ HomeController LISTO");
         }
@@ -141,18 +166,39 @@ public class HomeController {
                                 ModoInteligentePrefs.isImpresionInteligenteActiva());
         }
 
+        private KeyFacilLoginService keyFacilLoginService;
+
+        public void setKeyFacilLoginService(KeyFacilLoginService service) {
+                this.keyFacilLoginService = service;
+        }
+
+        // =====================================================
+        // VENTANA FLOTANTE
+        // =====================================================
+        private void aplicarVentanaFlotante() {
+                Platform.runLater(() -> {
+                        if (apagando)
+                                return;
+                        if (ModoInteligentePrefs.isVentanaFlotanteActiva()) {
+                                if (floatingWidget == null) {
+                                        floatingWidget = new FloatingWidget(() -> {
+                                                aplicarModoInteligente(); // arranca/detiene servicios y túnel
+                                                actualizarBotonNavegador();
+                                        });
+                                        floatingWidget.show();
+                                } else {
+                                        floatingWidget.refrescar();
+                                }
+                        } else if (floatingWidget != null) {
+                                floatingWidget.close();
+                                floatingWidget = null;
+                        }
+                });
+        }
+
         // =====================================================
         // ARRANQUE / PARADA DE SERVICIOS
         // =====================================================
-
-        /**
-         * Encola el estado deseado. Se ejecuta en un único hilo, en orden.
-         * Orden de cada ejecución:
-         *   1) APAGAR lo que sobra (con el túnel todavía arriba, para que los servicios
-         *      puedan desinstalar sus scripts de las pestañas de Chrome).
-         *   2) Si no queda ningún servicio → apagar el túnel.
-         *   3) Si queda alguno → asegurar túnel y arrancar los que falten.
-         */
         private void iniciarServiciosConTunel(boolean modo, boolean print) {
                 if (apagando)
                         return;
@@ -172,13 +218,11 @@ public class HomeController {
 
                 System.out.println("⚙️ Aplicando estado → Modo=" + modo + " | Impresión=" + print);
 
-                // 1) Apagar primero lo que corresponda
                 if (!modo)
                         detenerMonitor();
                 if (!print)
                         detenerImpresion();
 
-                // 2) Nada activo → apagar túnel
                 if (!modo && !print) {
                         try {
                                 TunnelService.detener();
@@ -189,7 +233,6 @@ public class HomeController {
                         return;
                 }
 
-                // 3) Hay algo activo → túnel arriba
                 try {
                         System.out.println("▶ TunnelService.iniciar()");
                         TunnelService.iniciar();
@@ -212,7 +255,7 @@ public class HomeController {
                                 return;
                         KeyFacilMonitorService actual = this.keyFacilMonitor;
                         if (actual != null && actual.isRunning())
-                                return; // ya está vivo
+                                return;
                         if (actual != null) {
                                 try {
                                         actual.stop();
@@ -243,7 +286,7 @@ public class HomeController {
                         if (kfm == null)
                                 return;
                         try {
-                                kfm.stop(); // bloquea hasta limpiar las pestañas
+                                kfm.stop();
                                 System.out.println("🔴 Modo Inteligente DESACTIVADO");
                         } catch (Throwable t) {
                                 System.err.println("❌ Falló al detener KeyFacilMonitor: " + t);
@@ -284,7 +327,7 @@ public class HomeController {
                         if (cps == null)
                                 return;
                         try {
-                                cps.stop(); // bloquea hasta limpiar las pestañas
+                                cps.stop();
                                 System.out.println("🔴 Impresión Inteligente DESACTIVADA");
                         } catch (Throwable t) {
                                 System.err.println("❌ Falló al detener ChromePrintService: " + t);
@@ -305,18 +348,79 @@ public class HomeController {
         private void verificarPinEmpleado() {
                 if (configManager == null || configManager.getEmpleadoActual() == null)
                         return;
+
                 new Thread(() -> {
                         boolean tienePin = configManager.tienePin();
+
                         Platform.runLater(() -> {
-                                if (!tienePin) {
+                                // Si es KeyFácil → NO abrir el modal de crear PIN
+                                if (!tienePin && !loginPorKeyFacil) {
                                         System.out.println(
                                                         "⚠️ El empleado no tiene PIN. Abriendo ventana para crearlo...");
                                         abrirVentanaCrearPin();
-                                } else {
+                                        configManager.recargarEmpleado();
+                                } else if (tienePin) {
                                         System.out.println("✅ El empleado ya tiene PIN.");
+                                }
+
+                                // Login por KeyFácil → abrir caja automáticamente
+                                if (loginPorKeyFacil) {
+                                        autoAbrirCajaPorKeyFacil();
                                 }
                         });
                 }).start();
+        }
+
+        // =====================================================
+        // APERTURA AUTOMÁTICA DE CAJA (solo login KeyFácil)
+        // =====================================================
+        private void autoAbrirCajaPorKeyFacil() {
+                System.out.println("🚀 Login por KeyFácil detectado → abriendo caja automáticamente...");
+
+                javafx.animation.PauseTransition delay = new javafx.animation.PauseTransition(
+                                javafx.util.Duration.millis(1200));
+
+                delay.setOnFinished(ev -> {
+                        try {
+                                if (printerManager == null) {
+                                        System.err.println("⚠️ printerManager aún no listo.");
+                                        return;
+                                }
+
+                                // 1) Validar el PIN contra la BD
+                                if (pinEmpleado == null || pinEmpleado.isEmpty()) {
+                                        System.err.println("⚠️ No hay PIN almacenado. Se omite apertura.");
+                                        return;
+                                }
+                                if (!configManager.validarPin(pinEmpleado)) {
+                                        System.err.println("⚠️ PIN inválido. Se omite apertura.");
+                                        return;
+                                }
+                                System.out.println("✅ PIN válido: " + pinEmpleado);
+
+                                // 2) Activar la sesión interna de HotkeyManager vía reflexión
+                                // (equivale a escribir Ctrl + PIN + Win manualmente)
+                                try {
+                                        java.lang.reflect.Method m = HotkeyManager.class
+                                                        .getDeclaredMethod("startSession");
+                                        m.setAccessible(true);
+                                        m.invoke(hotkeyManager);
+                                        System.out.println("🔑 Sesión activada automáticamente.");
+                                } catch (Exception ex) {
+                                        System.err.println("⚠️ No se pudo activar sesión: " + ex.getMessage());
+                                }
+
+                                // 3) Abrir la caja
+                                abrirCaja();
+                                System.out.println("✅ Caja abierta automáticamente (sesión KeyFácil).");
+
+                        } catch (Exception ex) {
+                                System.err.println("❌ No se pudo abrir la caja automáticamente: " + ex.getMessage());
+                                ex.printStackTrace();
+                        }
+                });
+
+                delay.play();
         }
 
         private void abrirVentanaCrearPin() {
@@ -465,6 +569,7 @@ public class HomeController {
                         abrirVentanaCrearPin();
                         return;
                 }
+                guardarPosicionVentana();
                 trayManager.ocultarEnBandeja();
         }
 
@@ -516,6 +621,7 @@ public class HomeController {
                         if (controller != null) {
                                 controller.setOnGuardado(() -> {
                                         aplicarModoInteligente();
+                                        aplicarVentanaFlotante();
                                         actualizarBotonNavegador();
                                         actualizarBotonesModulos();
                                         mostrarHome();
@@ -592,16 +698,52 @@ public class HomeController {
                                 ModoInteligentePrefs.isImpresionInteligenteActiva());
         }
 
+        // =====================================================
+        // CIERRE DE SESIÓN AUTOMÁTICO
+        // =====================================================
+        public void cerrarSesionForzado() {
+                Platform.runLater(() -> {
+                        try {
+                                System.out.println("🔐 Cerrando sesión automáticamente por cierre en el navegador...");
+
+                                // 1. Detener todos los servicios activos
+                                shutdownServices();
+
+                                // 2. Cargar la pantalla de login
+                                FXMLLoader loader = new FXMLLoader(
+                                                getClass().getResource("/fx/login.fxml"));
+                                javafx.scene.Parent loginRoot = loader.load();
+
+                                Stage loginStage = new Stage();
+                                loginStage.setScene(new Scene(loginRoot));
+                                loginStage.initStyle(StageStyle.UNDECORATED);
+                                loginStage.show();
+
+                                // 3. Cerrar la ventana actual del home
+                                if (primaryStage != null) {
+                                        primaryStage.close();
+                                }
+
+                                System.out.println("🔐 Sesión cerrada automáticamente.");
+
+                        } catch (Exception e) {
+                                e.printStackTrace();
+                                AlertaHelper.mostrar("Error",
+                                                "No se pudo regresar al login automáticamente.\nDetalle: "
+                                                                + e.getMessage(),
+                                                AlertaHelper.AlertType.ERROR);
+                        }
+                });
+        }
+
         @FXML
         private void cerrarSesion() {
                 AlertaHelper.confirmar("Cerrar Sesión",
                                 "¿Está seguro de que desea cerrar sesión y volver al login?",
                                 () -> {
                                         try {
-                                                // 1. Detener todos los servicios activos
                                                 shutdownServices();
 
-                                                // 2. Cargar la pantalla de login
                                                 FXMLLoader loader = new FXMLLoader(
                                                                 getClass().getResource("/fx/login.fxml"));
                                                 javafx.scene.Parent loginRoot = loader.load();
@@ -611,7 +753,6 @@ public class HomeController {
                                                 loginStage.initStyle(StageStyle.UNDECORATED);
                                                 loginStage.show();
 
-                                                // 3. Cerrar la ventana actual del home
                                                 if (primaryStage != null) {
                                                         primaryStage.close();
                                                 }
@@ -685,12 +826,25 @@ public class HomeController {
                 btnPapelBond.setVisible(papelBondActivo);
                 btnPapelBond.setManaged(papelBondActivo);
 
-                System.out.println("🔧 Sidebar → Papel Bond: "
-                                + (papelBondActivo ? "VISIBLE" : "OCULTO"));
+                System.out.println("🔧 Sidebar → Papel Bond: " + (papelBondActivo ? "VISIBLE" : "OCULTO"));
         }
 
         private void abrirCaja() {
                 printerManager.abrirCaja();
+        }
+
+        // =====================================================
+        // CERRAR SESIÓN DEL CAJERO (para que el nuevo PIN tome efecto)
+        // =====================================================
+        public void cancelarSesionCaja() {
+                if (hotkeyManager != null) {
+                        try {
+                                hotkeyManager.cancelSession();
+                                System.out.println("🔐 Sesión de caja cancelada (nuevo PIN aplicado).");
+                        } catch (Exception e) {
+                                System.err.println("⚠️ No se pudo cancelar la sesión: " + e.getMessage());
+                        }
+                }
         }
 
         private void cargarImpresoraGuardada() {
@@ -700,17 +854,36 @@ public class HomeController {
         // =====================================================
         // STAGE / CICLO DE VIDA
         // =====================================================
+        private void guardarPosicionVentana() {
+                if (primaryStage != null && !primaryStage.isIconified()) {
+                        ModoInteligentePrefs.guardarPosicionMain(primaryStage.getX(), primaryStage.getY());
+                }
+        }
+
+        private void restaurarPosicionVentana() {
+                double sx = ModoInteligentePrefs.getMainX();
+                double sy = ModoInteligentePrefs.getMainY();
+                if (!Double.isNaN(sx) && !Double.isNaN(sy)
+                                && !Screen.getScreensForRectangle(sx, sy, 1, 1).isEmpty()) {
+                        primaryStage.setX(sx);
+                        primaryStage.setY(sy);
+                }
+        }
+
         public void setPrimaryStage(Stage stage) {
                 this.primaryStage = stage;
                 trayManager = new TrayManager(primaryStage);
                 trayManager.setHotkeyManager(hotkeyManager);
                 trayManager.setShutdownCallback(this::shutdownServices);
 
+                restaurarPosicionVentana();
+
                 primaryStage.setOnCloseRequest(e -> {
                         e.consume();
                         if (!configManager.tienePin()) {
                                 abrirVentanaCrearPin();
                         } else {
+                                guardarPosicionVentana();
                                 trayManager.ocultarEnBandeja();
                         }
                 });
@@ -744,8 +917,26 @@ public class HomeController {
         }
 
         public void shutdownServices() {
-                // Bloquea cualquier arranque pendiente del orquestador
+
+                instanciaActual = null;
                 apagando = true;
+
+                // Cerrar la ventana flotante
+                Platform.runLater(() -> {
+                        if (floatingWidget != null) {
+                                floatingWidget.close();
+                                floatingWidget = null;
+                        }
+                });
+
+                if (keyFacilLoginService != null) {
+                        try {
+                                keyFacilLoginService.stop();
+                        } catch (Exception ignored) {
+                        }
+                        keyFacilLoginService = null;
+                }
+
                 orquestador.shutdown();
 
                 try {
@@ -755,7 +946,6 @@ public class HomeController {
                         if (hotkeyManager != null)
                                 hotkeyManager.stopListening();
 
-                        // El túnel se apaga AL FINAL, cuando los servicios ya limpiaron las pestañas
                         TunnelService.detener();
                 } catch (Exception e) {
                         System.err.println("Error cerrando servicios: " + e.getMessage());
