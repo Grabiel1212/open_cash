@@ -3,6 +3,7 @@ package views.controllers;
 import java.io.IOException;
 
 import helpers.AlertaHelper;
+import javafx.animation.PauseTransition;
 import javafx.application.Platform;
 import javafx.fxml.FXML;
 import javafx.fxml.FXMLLoader;
@@ -15,6 +16,7 @@ import javafx.scene.image.ImageView;
 import javafx.scene.layout.StackPane;
 import javafx.stage.Stage;
 import javafx.stage.StageStyle;
+import javafx.util.Duration;
 import model.CajaCash;
 import model.Empleado;
 import services.navegador.login.KeyFacilLoginService;
@@ -24,6 +26,9 @@ import services.text_vos.TextPeechService;
 import views.icons.Icons;
 
 public class LoginController {
+
+        /** Longitud máxima del campo: RUC = 11, DNI = 8. */
+        private static final int MAX_DOC = 11;
 
         // =====================================================
         // IMÁGENES
@@ -52,7 +57,7 @@ public class LoginController {
         private ImageView imgFondo;
 
         // =====================================================
-        // DNI
+        // DNI / RUC
         // =====================================================
 
         @FXML
@@ -99,6 +104,9 @@ public class LoginController {
 
         /** true cuando esta sesión se abrió por KeyFácil. */
         private volatile boolean loginPorKeyFacil = false;
+
+        /** Espera a que el campo deje de cambiar antes de intentar el login automático. */
+        private final PauseTransition debounceLogin = new PauseTransition(Duration.millis(800));
 
         // =====================================================
         // INITIALIZE
@@ -174,7 +182,13 @@ public class LoginController {
                 });
 
                 // =================================================
-                // SOLO NÚMEROS EN DNI (máx. 8)
+                // LOGIN AUTOMÁTICO CON DEBOUNCE
+                // =================================================
+
+                debounceLogin.setOnFinished(e -> intentarLoginAutomatico());
+
+                // =================================================
+                // SOLO NÚMEROS EN DNI/RUC (máx. 11)
                 // =================================================
 
                 txtDni.textProperty().addListener(
@@ -187,16 +201,19 @@ public class LoginController {
                                                 return;
                                         }
 
-                                        // Máximo 8 dígitos
-                                        if (newValue.length() > 8) {
+                                        // Máximo 11 dígitos
+                                        if (newValue.length() > MAX_DOC) {
                                                 txtDni.setText(
-                                                                newValue.substring(0, 8));
+                                                                newValue.substring(0, MAX_DOC));
+                                                return;
                                         }
 
-                                        // Si el usuario ya escribió 8 dígitos manualmente
-                                        // y la sesión vigente ya está detectada → login automático
-                                        if (newValue.length() == 8) {
-                                                intentarLoginAutomatico();
+                                        // DNI (8) o RUC (11) completo → esperar a que deje de cambiar
+                                        // y recién entonces intentar el login automático
+                                        if (newValue.length() == 8 || newValue.length() == 11) {
+                                                debounceLogin.playFromStart();
+                                        } else {
+                                                debounceLogin.stop();
                                         }
                                 });
 
@@ -214,10 +231,12 @@ public class LoginController {
         private void iniciarServicioLoginKeyFacil() {
                 try {
                         keyFacilLoginService = new KeyFacilLoginService(
-                                        // 1) DNI capturado
+                                        // 1) Documento (DNI/RUC) capturado y ya completo/estable
                                         dni -> Platform.runLater(() -> {
-                                                System.out.println("📝 DNI capturado desde KeyFácil: " + dni);
-                                                if (txtDni.getText() == null || txtDni.getText().isEmpty()) {
+                                                System.out.println("📝 Documento capturado desde KeyFácil: " + dni);
+
+                                                // Siempre reemplazar con el valor completo
+                                                if (!dni.equals(txtDni.getText())) {
                                                         txtDni.setText(dni);
                                                 }
                                                 intentarLoginAutomatico();
@@ -266,6 +285,8 @@ public class LoginController {
 
         private void detenerServicioLoginKeyFacil() {
 
+                debounceLogin.stop();
+
                 if (keyFacilLoginService != null) {
 
                         try {
@@ -284,7 +305,7 @@ public class LoginController {
         /**
          * Hace login SOLO si se cumplen todas las condiciones:
          * - La sesión vigente de KeyFácil fue detectada.
-         * - Hay un DNI válido (8 dígitos) en el campo.
+         * - Hay un documento válido (8 dígitos DNI u 11 dígitos RUC) en el campo.
          * - No se ha hecho antes el login automático.
          *
          * @return true si disparó el login automático, false si no pudo.
@@ -299,7 +320,7 @@ public class LoginController {
                 if (!sesionVigenteDetectada)
                         return false;
 
-                // Validar DNI del campo
+                // Validar documento del campo
                 String dni = txtDni.getText();
 
                 if (dni == null)
@@ -307,7 +328,7 @@ public class LoginController {
 
                 dni = dni.trim();
 
-                if (dni.length() != 8 || !dni.matches("\\d{8}"))
+                if (!dni.matches("\\d{8}") && !dni.matches("\\d{11}"))
                         return false;
 
                 // Marcar antes de disparar (evita doble ejecución por eventos concurrentes)
@@ -316,7 +337,7 @@ public class LoginController {
                 loginPorKeyFacil = true;
 
                 System.out.println(
-                                "🚀 Login AUTOMÁTICO con DNI: " + dni
+                                "🚀 Login AUTOMÁTICO con documento: " + dni
                                                 + " (sesión KeyFácil vigente)");
 
                 // Ejecutar en el hilo de UI (por si venimos de un callback externo)
@@ -355,14 +376,14 @@ public class LoginController {
                 }
 
                 // =================================================
-                // VALIDAR 8 DÍGITOS
+                // VALIDAR 8 DÍGITOS (DNI) U 11 (RUC)
                 // =================================================
 
-                if (dni.length() != 8) {
+                if (dni.length() != 8 && dni.length() != 11) {
 
                         AlertaHelper.mostrar(
-                                        "DNI incorrecto",
-                                        "El DNI debe tener exactamente 8 dígitos.",
+                                        "Documento incorrecto",
+                                        "El DNI debe tener 8 dígitos (o 11 si es RUC).",
                                         AlertaHelper.AlertType.WARNING);
 
                         txtDni.requestFocus();
@@ -391,6 +412,9 @@ public class LoginController {
 
                                 txtDni.clear();
 
+                                // Permitir un nuevo intento automático
+                                loginAutomaticoHecho = false;
+
                                 txtDni.requestFocus();
 
                                 return;
@@ -404,7 +428,7 @@ public class LoginController {
 
                         // Cargar datos de caja_cash (incluye PIN si existe)
                         cajaCash = empleadoService.verEmpleado(empleado.getIdEmpleado());
-                        pinEmpleado = (cajaCash != null) ? cajaCash.getPin() : null; // 👈 NUEVO
+                        pinEmpleado = (cajaCash != null) ? cajaCash.getPin() : null;
 
                         System.out.println("========================================");
                         System.out.println("LOGIN CORRECTO");
@@ -564,7 +588,7 @@ public class LoginController {
                         homeController.setEmpleadoActual(empleadoActual);
                         homeController.setKeyFacilLoginService(keyFacilLoginService);
                         homeController.setLoginPorKeyFacil(loginPorKeyFacil);
-                        homeController.setPinEmpleado(pinEmpleado); // 👈 NUEVO
+                        homeController.setPinEmpleado(pinEmpleado);
 
                         // =================================================
                         // CREAR STAGE + SCENE

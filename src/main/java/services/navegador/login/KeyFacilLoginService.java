@@ -31,6 +31,9 @@ public class KeyFacilLoginService {
     private static final int POLL_TIMEOUT_MS = 3000;
     private static final long POLL_INTERVAL_MS = 500;
 
+    /** Lecturas consecutivas iguales necesarias para dar el valor por "terminado de escribir". */
+    private static final int LECTURAS_ESTABLES = 2;
+
     private final Consumer<String> onUsuarioCapturado;
     private final Runnable onSesionVigente;
     private final Runnable onLoginExitoso;
@@ -201,10 +204,21 @@ public class KeyFacilLoginService {
     private void inyectarHook(String sessionId) {
         String script = """
                 (function() {
-                    if (window.__kfLoginInit) return;
-                    window.__kfLoginInit = true;
+                    if (window.__kfLoginInit2) return;
+                    window.__kfLoginInit2 = true;
                     window.__kfLoginVigente = false;
                     window.__kfSesionCerrada = false;
+
+                    // Si el usuario escribe en el input de usuario, cualquier "vigente" anterior ya no vale
+                    document.addEventListener('input', function(e) {
+                        try {
+                            var t = e.target;
+                            if (t && t.getAttribute && t.getAttribute('formcontrolname') === 'username') {
+                                window.__kfLoginVigente = false;
+                            }
+                        } catch (x) {}
+                    }, true);
+
                     var _log = console.log;
                     console.log = function() {
                         try {
@@ -250,7 +264,7 @@ public class KeyFacilLoginService {
                             userVal: input ? input.value : null,
                             vigente: !!window.__kfLoginVigente,
                             sesionCerrada: !!window.__kfSesionCerrada,
-                            hookOk: !!window.__kfLoginInit
+                            hookOk: !!window.__kfLoginInit2
                         });
                     } catch (e) {
                         return JSON.stringify({ error: String(e) });
@@ -283,22 +297,55 @@ public class KeyFacilLoginService {
             procesarEstado(st, info);
     }
 
+    /** DNI (8 dígitos) o RUC (11 dígitos). */
+    private static boolean esDocumentoValido(String v) {
+        return v != null && (v.matches("\\d{8}") || v.matches("\\d{11}"));
+    }
+
+    private void capturarDocumento(String userVal) {
+        if (userVal.equals(ultimoUsuario))
+            return;
+        ultimoUsuario = userVal;
+        System.out.println("📝 [Login] Documento capturado: " + userVal);
+        if (onUsuarioCapturado != null) {
+            try {
+                onUsuarioCapturado.accept(userVal);
+            } catch (Exception ignored) {
+            }
+        }
+    }
+
+    private void limpiarVigente(String sessionId) {
+        try {
+            Map<String, Object> p = new LinkedHashMap<>();
+            p.put("expression", "window.__kfLoginVigente = false;");
+            p.put("returnByValue", true);
+            enviar("Runtime.evaluate", p, 2000, sessionId);
+        } catch (Exception ignored) {
+        }
+    }
+
     private void procesarEstado(Map<String, Object> st, PestanaInfo info) {
         String url = (String) st.get("url");
-        String userVal = st.get("userVal") instanceof String s ? s : null;
+        String userVal = st.get("userVal") instanceof String s ? s.trim() : null;
         boolean vigente = Boolean.TRUE.equals(st.get("vigente"));
         boolean sesionCerrada = Boolean.TRUE.equals(st.get("sesionCerrada"));
         boolean hookOk = Boolean.TRUE.equals(st.get("hookOk"));
 
         if (url == null)
             return;
-        if (!hookOk)
+        if (!hookOk) {
             inyectarHook(info.sessionId);
+            return;
+        }
 
-        // ¡DETECCIÓN DE CIERRE DE SESIÓN EN CUALQUIER PESTAÑA!
+        // CIERRE DE SESIÓN EN CUALQUIER PESTAÑA
         if (sesionCerrada) {
             System.out.println("🚪 [Login] Sesión cerrada en pestaña " + info.tabId.substring(0, 8));
             limpiarFlag(info.sessionId);
+            ultimoUsuario = null;
+            vigenteNotificado = false;
+            loginExitosoNotificado = false;
             if (onSesionCerrada != null) {
                 try {
                     onSesionCerrada.run();
@@ -310,40 +357,71 @@ public class KeyFacilLoginService {
 
         boolean enLogin = url.contains("/auth/iniciar-sesion");
         boolean enBienvenido = url.contains("/bienvenido");
-        if (enBienvenido)
-            vigente = true;
 
-        if (enLogin && userVal != null && !userVal.isEmpty()) {
-            if (!userVal.equals(ultimoUsuario)) {
-                ultimoUsuario = userVal;
-                System.out.println("📝 [Login] DNI capturado: " + userVal);
-                if (onUsuarioCapturado != null) {
-                    try {
-                        onUsuarioCapturado.accept(userVal);
-                    } catch (Exception ignored) {
+        if (enLogin) {
+            // De vuelta en el login: permitir nuevas notificaciones
+            vigenteNotificado = false;
+            loginExitosoNotificado = false;
+
+            if (userVal == null || userVal.isEmpty()) {
+                info.ultimoValor = null;
+                info.lecturasIguales = 0;
+                ultimoUsuario = null;
+                if (vigente)
+                    limpiarVigente(info.sessionId); // mensaje viejo sin usuario: ignorar
+            } else {
+                if (userVal.equals(info.ultimoValor)) {
+                    info.lecturasIguales++;
+                } else {
+                    info.ultimoValor = userVal;
+                    info.lecturasIguales = 1;
+                }
+
+                // Valor estable y completo → capturar (solo rellena el campo, NO entra)
+                if (info.lecturasIguales >= LECTURAS_ESTABLES && esDocumentoValido(userVal)) {
+                    capturarDocumento(userVal);
+                }
+
+                // KeyFácil validó el usuario (mensaje posterior a tu último cambio)
+                if (vigente) {
+                    if (esDocumentoValido(userVal)) {
+                        capturarDocumento(userVal); // por si diste Entrar muy rápido
+                        limpiarVigente(info.sessionId);
+                        if (!vigenteNotificado) {
+                            vigenteNotificado = true;
+                            System.out.println("✨ [Login] Sesión vigente: KeyFácil validó " + userVal);
+                            if (onSesionVigente != null) {
+                                try {
+                                    onSesionVigente.run();
+                                } catch (Exception ignored) {
+                                }
+                            }
+                        }
+                    } else {
+                        limpiarVigente(info.sessionId); // documento incompleto: no es válido
                     }
                 }
             }
         }
 
-        if (vigente && !vigenteNotificado) {
-            vigenteNotificado = true;
-            System.out.println("✨ [Login] Sesión vigente detectada.");
-            if (onSesionVigente != null) {
-                try {
-                    onSesionVigente.run();
-                } catch (Exception ignored) {
+        if (enBienvenido) {
+            if (!vigenteNotificado) {
+                vigenteNotificado = true;
+                if (onSesionVigente != null) {
+                    try {
+                        onSesionVigente.run();
+                    } catch (Exception ignored) {
+                    }
                 }
             }
-        }
-
-        if (enBienvenido && !loginExitosoNotificado) {
-            loginExitosoNotificado = true;
-            System.out.println("✅ [Login] Login exitoso.");
-            if (onLoginExitoso != null) {
-                try {
-                    onLoginExitoso.run();
-                } catch (Exception ignored) {
+            if (!loginExitosoNotificado) {
+                loginExitosoNotificado = true;
+                System.out.println("✅ [Login] Login exitoso.");
+                if (onLoginExitoso != null) {
+                    try {
+                        onLoginExitoso.run();
+                    } catch (Exception ignored) {
+                    }
                 }
             }
         }
@@ -411,6 +489,10 @@ public class KeyFacilLoginService {
     private static class PestanaInfo {
         final String tabId;
         final String sessionId;
+
+        // Para detectar que el usuario terminó de escribir
+        String ultimoValor = null;
+        int lecturasIguales = 0;
 
         PestanaInfo(String tabId, String sessionId) {
             this.tabId = tabId;
